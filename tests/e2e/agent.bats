@@ -112,6 +112,19 @@ teardown_file () {
     check "the calls were made" 5 "$(grep -c "GET /leak/.* good" "$WORKDIR/service.log")"
 }
 
+@test "an answer does not show how much of a guess of the secret is right" {
+    local text="some text before it, longer than the secret is" right=${TOKEN:0:9} wrong w
+    wrong=${right%?}$([ "${right: -1}" = 0 ] && echo 1 || echo 0)
+    text=${text// /_}
+    w=$(workspace)
+    pieces () { tr -d '\r' < "$w/$1"; }
+    agent "$(policy "$w")" sh -c "u=\$VELARX_AGENT_URL/api/leak/say
+        curl -s --raw \$u/$text$right > right; curl -s --raw \$u/$text$wrong > wrong"
+    check "the answer comes in full" "$text$right" "$(pieces right | grep -vxE '[0-9A-F]+' | tr -d '\n')"
+    check "in two pieces and an end" 3 "$(pieces right | grep -cxE '[0-9A-F]+')"
+    check "of the same sizes as another" "$(pieces wrong | grep -xE '[0-9A-F]+')" "$(pieces right | grep -xE '[0-9A-F]+')"
+}
+
 @test "what the agent changed is in the receipt" {
     local w; w=$(workspace)
     echo old > "$w/changed"; echo old > "$w/removed"; echo old > "$w/kept"

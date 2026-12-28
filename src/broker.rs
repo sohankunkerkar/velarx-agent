@@ -201,19 +201,28 @@ struct Guard {
     body: Incoming,
     secret: Option<Vec<u8>>,
     links: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The end of what came so far, if the secret or an address could begin there.
+    /// The end of what came so far: see `kept_back`.
     held: Vec<u8>,
     sandbox: Arc<Sandbox>,
     call: u64,
     over: bool,
 }
 
-/// How much of the end of `data` is a beginning of `secret`.
-fn beginning(data: &[u8], secret: &[u8]) -> usize {
-    (1..secret.len().min(data.len() + 1))
+/// How much of the end of `data` is a beginning of `address`.
+fn beginning(data: &[u8], address: &[u8]) -> usize {
+    (1..address.len().min(data.len() + 1))
         .rev()
-        .find(|n| data.ends_with(&secret[..*n]))
+        .find(|n| data.ends_with(&address[..*n]))
         .unwrap_or(0)
+}
+
+/// How much of the end of `data` waits for what comes next.  For the secret it is
+/// always the same: an agent can have a service say what it guesses, and would
+/// see in the sizes of the pieces how much of the guess is right.
+fn kept_back(data: &[u8], secret: Option<&[u8]>, links: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let secret = secret.map_or(0, |s| s.len().saturating_sub(1).min(data.len()));
+    let links = links.iter().map(|(from, _)| beginning(data, from));
+    links.max().unwrap_or(0).max(secret)
 }
 
 /// The data with each address of `links` replaced, up to its last `keep` bytes,
@@ -297,8 +306,7 @@ impl hyper::body::Body for Guard {
                     .end(self.call, "stopped: the answer had the secret in it".into());
                 return Poll::Ready(Some(Err("the answer had the secret in it".into())));
             }
-            let wanted = self.links.iter().map(|(from, _)| from).chain(&self.secret);
-            let keep = wanted.map(|w| beginning(&all, w)).max().unwrap_or(0);
+            let keep = kept_back(&all, self.secret.as_deref(), &self.links);
             (all, self.held) = replaced(&all, &self.links, keep);
             if !all.is_empty() {
                 return Poll::Ready(Some(Ok(Frame::data(all.into()))));
@@ -957,13 +965,32 @@ mod tests {
     }
 
     #[test]
-    fn only_a_possible_beginning_of_the_secret_is_held_back() {
+    fn a_possible_beginning_of_an_address_is_found() {
         assert_eq!(beginning(b"hello", b"tok-1"), 0);
         assert_eq!(beginning(b"hello to", b"tok-1"), 2);
         assert_eq!(beginning(b"tok-", b"tok-1"), 4);
         assert_eq!(beginning(b"aab", b"aaab"), 0);
         assert_eq!(beginning(b"xaa", b"aaab"), 2);
         assert_eq!(beginning(b"", b"x"), 0);
+    }
+
+    #[test]
+    fn what_is_held_back_does_not_tell_of_the_secret() {
+        let whole = b"tok-12345";
+        let secret = Some(whole.as_slice());
+        for size in 0..40 {
+            let any = kept_back(&vec![b'x'; size], secret, &[]);
+            assert_eq!(any, size.min(8));
+            for right in 0..=size.min(8) {
+                let mut data = vec![b'x'; size - right];
+                data.extend_from_slice(&whole[..right]);
+                assert_eq!(kept_back(&data, secret, &[]), any, "{right} of {size}");
+            }
+        }
+        let links = [(b"https://a.very.long.host/".to_vec(), vec![])];
+        assert_eq!(kept_back(b"see https://a.very.long", secret, &links), 19);
+        assert_eq!(kept_back(b"see https://a", None, &links), 9);
+        assert_eq!(kept_back(b"see", None, &[]), 0);
     }
 
     #[test]

@@ -39,6 +39,8 @@ can enter it, unless its file system is mounted `nosuid`.
   is code that an interpreter reads from a call.
 * An answer that has the secret in it is stopped; one that has it encoded is
   not.
+* The end of a streamed answer comes late, and with it the length of the secret
+  shows; how much of a guess of the secret is right does not.
 * The receipt does not say what became of a push that waits.
 * An allowed service sees all that the agent sends it.
 * There is no limit of the disk or of the CPU.
