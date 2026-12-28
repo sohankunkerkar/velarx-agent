@@ -3,14 +3,14 @@
 //! kept as it was sent, without the secret, until `keep` or `discard`.
 use crate::broker::{self, Body, Failure};
 use crate::policy::Service;
-use crate::{receipt, Res};
+use crate::{compare, files, receipt, Res};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper::header::HeaderMap;
 use hyper::Request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -45,6 +45,12 @@ pub struct Change {
     pub name: String,
     pub old: String,
     pub new: String,
+}
+
+impl Change {
+    fn deletes(&self) -> bool {
+        self.new.bytes().all(|b| b == b'0')
+    }
 }
 
 /// The list at the start of a push, read as it comes.
@@ -409,12 +415,80 @@ fn told(push: &Waiting) -> String {
     let refs: Vec<_> = push
         .changes
         .iter()
-        .map(|c| match c.new.bytes().all(|b| b == b'0') {
+        .map(|c| match c.deletes() {
             true => format!("{:?} deleted", c.name),
-            false => format!("{:?} to {}", c.name, &c.new[..12]),
+            false => format!("{:?} to {}", c.name, c.new),
         })
         .collect();
     format!("{:?}: {}", push.uri, refs.join(", "))
+}
+
+/// Where the pack of a saved push begins.
+fn pack_at(body: &Path) -> Res<u64> {
+    let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", body.display());
+    let mut start = Vec::new();
+    std::fs::File::open(body)
+        .and_then(|f| f.take(2 * LIST as u64).read_to_end(&mut start))
+        .map_err(|e| bad(&e))?;
+    let mut list = List::default();
+    match list.more(&start) {
+        Ok(true) => Ok(list.at as u64),
+        Ok(false) => Err(bad(&"it has no end of its list")),
+        Err(e) => Err(bad(&e)),
+    }
+}
+
+/// Whether the files of each commit of a push are those of the copy of its run,
+/// which are all that the user can have tried: a line for each.
+fn compared(id: &str, about: &Path, push: &Waiting) -> String {
+    let commits: Vec<_> = push.changes.iter().filter(|c| !c.deletes()).collect();
+    let found = files::copy_of(id).and_then(|copy| {
+        let (Some((_lock, home, workspace)), false) = (copy, commits.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let body = about.with_extension("push");
+        let pushed = compare::Pushed {
+            push: &body,
+            at: pack_at(&body)?,
+            workspace: &workspace,
+            copy: &files::tree_of(&home),
+            home: &home,
+        };
+        let ids: Vec<_> = commits.iter().map(|c| c.new.as_str()).collect();
+        pushed.differing(&ids)
+    });
+    match found {
+        Err(e) => format!("    not compared with the files that wait: {e}\n"),
+        Ok(found) => (commits.iter().zip(found))
+            .map(|(c, names)| match names.len() {
+                0 => format!("    {:?}: the same files as those that wait\n", c.name),
+                n => format!(
+                    "    {:?}: NOT the files that wait: {}{}\n",
+                    c.name,
+                    (names.iter().take(5).map(|n| format!("{n:?}")))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if n > 5 {
+                        format!(" and {} more", n - 5)
+                    } else {
+                        String::new()
+                    }
+                ),
+            })
+            .collect(),
+    }
+}
+
+/// What `keep` says before it brings the files: with them goes what is compared.
+pub fn told_before(name: &str) -> Res<String> {
+    let id = name.split('/').next().unwrap_or(name);
+    if name.ends_with("/files") || !waits(id)? {
+        return Ok(String::new());
+    }
+    let pushes = named(name)?;
+    Ok((pushes.iter())
+        .map(|(about, push)| format!("{}\n{}", told(push), compared(id, about, push)))
+        .collect())
 }
 
 /// How many pushes of the run `id` wait.
@@ -436,6 +510,7 @@ pub fn list() -> Res<String> {
         for (about, push) in waiting(&shelf(&id)?)? {
             let number = about.file_stem().unwrap_or_default().display();
             out += &format!("{id}/{number}  {}\n", told(&push));
+            out += &compared(&id, &about, &push);
         }
     }
     Ok(out)
@@ -739,6 +814,18 @@ mod tests {
         ]));
         assert!(!says(&[]));
         assert!(accepted(b"<html>", &waiting).is_err());
+    }
+
+    #[test]
+    fn the_pack_begins_after_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("1.push");
+        let data = push(&["refs/heads/a", "refs/heads/b"], "\0 report-status");
+        std::fs::write(&file, data.clone() + "0000 more of the pack").unwrap();
+        let at = pack_at(&file).unwrap() as usize;
+        assert_eq!(&data[at..], "PACK");
+        std::fs::write(&file, &data[..at - 4]).unwrap();
+        assert!(pack_at(&file).is_err());
     }
 
     #[test]

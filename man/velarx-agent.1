@@ -46,7 +46,7 @@ The agent works in a copy of the workspace (unless the policy says
 and the files that it changed wait for the user.  A git push waits too, unless all it changes is branches that the policy
 names for it.
 .B velarx\-agent held
-lists what waits.
+lists what waits, and whether the commit of a push has the same files as the copy.
 .B keep
 brings the files of the run
 .I ID

@@ -91,7 +91,10 @@ fn main() {
             print!("{files}{}", push::list()?);
             Ok(0)
         }),
-        Command::Keep { id } => each(&id, files::keep, push::keep),
+        Command::Keep { id } => push::told_before(&id).and_then(|told| {
+            print!("{told}");
+            each(&id, files::keep, push::keep)
+        }),
         Command::Discard { id } => each(&id, files::discard, push::discard),
         Command::Serve { socket } => broker::serve(&socket).map(|()| 0),
     };

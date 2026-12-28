@@ -39,7 +39,7 @@ fn beside(name: &str) -> Res<PathBuf> {
 
 /// Where the programs of the host are looked up: in no directory an agent, of
 /// this run or of another, can write to.
-const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\
+pub(crate) const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\
                     :/run/wrappers/bin:/run/current-system/sw/bin";
 
 /// The variables with a file that says which images may be pulled, or how.

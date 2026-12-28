@@ -559,3 +559,24 @@ refused () {
     check "what is in memory is said not to be" True "$(receipt 'r["files"]["/tmp"].startswith("NOT RECORDED")')"
     check "and the receipt says that it was gVisor" True "$(receipt '"runsc" in r["runtime"]')"
 }
+
+@test "the user is told when a push has not the files that wait" {
+    local id case main
+    repository mix; sed -i '/^in_place/d' "$P"
+    for case in same edit commit; do
+        agent "$P" sh -c "export HOME=/tmp GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t
+            echo $case-A > file; git add file; git commit -q -m A; git push -q origin HEAD:main
+            [ $case = same ] || echo $case-B > file; [ $case != commit ] || git commit -q -a -m B; true"
+        id=$(receipt 'r["id"]')
+        waiting held
+        check_match "$case: which commit it is" "^$id/[0-9]+ .*\"refs/heads/main\" to [0-9a-f]{40}$" "$output"
+        main=$(grep -A1 "^$id/[0-9]" <<< "$output" | tail -1)
+        [ $case = same ] && check "$case: held says so" '    "refs/heads/main": the same files as those that wait' "$main"
+        [ $case = same ] || check "$case: held says which" '    "refs/heads/main": NOT the files that wait: "file"' "$main"
+        waiting keep "$id"
+        check "$case: keep does it" 0 "$status"
+        check "$case: and says it too, first" "$main" "$(sed -n 2p <<< "$output")"
+        check "$case: the server has what was pushed" "$case-A" "$(git -C "$WORKDIR/mix.git" show main:file)"
+    done
+    check "nothing else is left" "" "$(ls "$WORKDIR/state/velarx-agent" | grep "$id.files")"
+}

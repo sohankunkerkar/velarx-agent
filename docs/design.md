@@ -21,7 +21,8 @@
 
 * **`velarx-agent run`** reads the policy, refuses a workspace that is not
   safe, starts the sandbox with `velarx run`, and writes the receipt.
-* **The broker** is the only process that reads the secrets.  It is a unit of
+* **The broker** has the secrets while an agent runs.  (`velarx-agent keep` reads
+  the one that a push needs.)  It is a unit of
   the user's service manager, shared by all runs, and leaves when there are none.
   Each sandbox is bound to it: no sandbox runs without its broker.
 * **The relay** listens in the sandbox, because common tools speak TCP and the

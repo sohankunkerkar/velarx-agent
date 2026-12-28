@@ -97,10 +97,21 @@ was rejected, `waiting for the user`.  A push that velarx-agent cannot read is
 refused.
 
 ```sh
-velarx-agent held         # what waits, of all runs
+velarx-agent held         # what waits, and whether a push has the files that wait
 velarx-agent keep ID      # send the pushes of a run (ID/N: one of them)
 velarx-agent discard ID   # or forget them
 ```
+
+A push has the files of its commit, and the agent may have gone on after it: what
+you try in the copy may not be what is sent.  While the files of the run wait too,
+`held` and `keep` say for each branch or tag whether its commit has the same files,
+or name those that differ.  Both read the commit that would be sent.  It is a
+warning: `keep` goes on.  Files that a `.gitignore` of the commit names do not
+count.  Some differ that are the same to you: those of a submodule or of Git LFS,
+those with other line ends, and new ones that only `.git/info/exclude` or a
+`.gitignore` outside the commit names (`.pytest_cache`).  It reads every file: some
+seconds for each push when there are tens of thousands.  It needs git 2.41 or
+later, and the workspace must be the repository.
 
 `keep` sends what the agent sent, in order, and stops at the first that the
 server refuses, as it does when the branch has changed since.  Of two pushes that

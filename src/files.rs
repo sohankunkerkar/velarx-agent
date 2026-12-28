@@ -26,6 +26,15 @@ struct About {
     before: Tree,
 }
 
+impl About {
+    fn of(home: &Path) -> Res<Self> {
+        let file = about_of(home);
+        let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
+        let text = std::fs::read(&file).map_err(|e| bad(&e))?;
+        serde_json::from_slice(&text).map_err(|e| bad(&e))
+    }
+}
+
 /// A `keep` that began: what it needs to go on when it is stopped.
 #[derive(Default, Serialize, Deserialize)]
 struct Began {
@@ -261,10 +270,7 @@ fn runs(name: &str) -> bool {
 
 impl Kept {
     fn of(home: &Path, earlier: Option<&tree::Look>) -> Res<Self> {
-        let file = about_of(home);
-        let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
-        let text = std::fs::read(&file).map_err(|e| bad(&e))?;
-        let about: About = serde_json::from_slice(&text).map_err(|e| bad(&e))?;
+        let about = About::of(home)?;
         let after = tree::look(&tree_of(home), true, earlier).tree;
         let changed = (tree::changes(&about.before, &after).into_iter())
             .map(|(name, what)| {
@@ -678,6 +684,16 @@ fn open(id: &str) -> Res<Option<(File, Kept)>> {
         return Ok(None);
     };
     Ok(Some((lock, Kept::of(&home, None)?)))
+}
+
+/// The copy of the run `id` that waits, with its lock: `home`, and the workspace
+/// it is of.
+pub fn copy_of(id: &str) -> Res<Option<(File, PathBuf, PathBuf)>> {
+    let Some((lock, home)) = locked(id)? else {
+        return Ok(None);
+    };
+    let workspace = About::of(&home)?.workspace;
+    Ok(Some((lock, home, workspace)))
 }
 
 /// Bring what the agent of the run `id` changed into its workspace: whether
