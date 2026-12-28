@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# What a hosted runner can check.  The end to end tests need a newer kernel and
+# stay with the contributor.  The nightly run is with velarx's main instead of
+# the commit in Cargo.toml.
+name: ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGOFLAGS: ${{ github.event_name != 'schedule' && '--locked' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+      - run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl
+      - if: github.event_name == 'schedule'
+        run: sed -i 's/rev = "[0-9a-f]*"/branch = "main"/' Cargo.toml
+      - run: make fmt-check clippy test build
