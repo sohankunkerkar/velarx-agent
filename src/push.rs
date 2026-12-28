@@ -510,7 +510,12 @@ pub fn list(only: Option<&str>) -> Res<String> {
         .collect();
     ids.sort();
     for id in ids {
-        for (about, push) in waiting(&shelf(&id)?)? {
+        let pushes = waiting(&shelf(&id)?)?;
+        // (else it is said with the files)
+        if !pushes.is_empty() && !files::waits(&dir.join(format!("{id}.files"))) {
+            out += &format!("{id}  {}\n", receipt::ended(&id)?);
+        }
+        for (about, push) in pushes {
             let number = about.file_stem().unwrap_or_default().display();
             out += &format!("{id}/{number}  {}\n", told(&push));
             out += &compared(&id, &about, &push);

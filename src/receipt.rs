@@ -225,6 +225,24 @@ pub fn verify(file: &Path) -> Res<String> {
     Ok(field("body")?.to_string())
 }
 
+/// How the agent of the run `id` ended, for the user.
+pub fn ended(id: &str) -> Res<String> {
+    let file = receipts_dir()?.join(format!("{id}.json"));
+    if !file.exists() {
+        return Ok("no receipt: how the agent ended is not known".into());
+    }
+    let body = match verify(&file) {
+        Ok(body) => body,
+        Err(e) => return Ok(format!("the receipt: {e}")),
+    };
+    let body: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(match body["exit_code"].as_i64() {
+        Some(0) => "the agent ended with exit code 0".into(),
+        Some(code) => format!("the agent FAILED: exit code {code}"),
+        None => "the receipt has no exit code".into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

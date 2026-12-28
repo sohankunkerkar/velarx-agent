@@ -722,8 +722,9 @@ pub fn list(only: Option<&str>) -> Res<String> {
             Ok(None) => continue,
             Err(e) => format!("{id}/files  {e}\n"),
             Ok(Some((_lock, kept))) => format!(
-                "{id}/files  {}\n{}    diff -r {:?} {:?}\n",
+                "{id}/files  {}\n    {}\n{}    diff -r {:?} {:?}\n",
                 kept.told(),
+                receipt::ended(&id)?,
                 kept.sorted().told(&id, only.is_some()),
                 kept.about.workspace,
                 tree_of(&home)

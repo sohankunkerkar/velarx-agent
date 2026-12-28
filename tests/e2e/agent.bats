@@ -143,7 +143,7 @@ teardown_file () {
 @test "the agent works in a copy, and its files wait for the user" {
     local w p id; w=$(workspace); p=$(copied "$w"); mkdir "$w/dir"
     echo old > "$w/changed"; echo old > "$w/removed"; echo old > "$w/kept"; echo old > "$w/dir/in"
-    agent "$p" sh -c 'cat changed; echo new > changed; rm removed; mkdir -p a/b; echo x > a/b/c; rm dir/in; rmdir dir; ln -s /etc dir; cp /bin/true su; chmod 6755 su; mkdir -p .git/hooks; echo x > .git/hooks/pre-commit'
+    agent "$p" sh -c 'cat changed; echo new > changed; rm removed; mkdir -p a/b; echo x > a/b/c; rm dir/in; rmdir dir; ln -s /etc dir; cp /bin/true su; chmod 6755 su; mkdir -p .git/hooks; echo x > .git/hooks/pre-commit; exit 3'
     id=$(receipt 'r["id"]')
     check_match "the agent has the files" "^old" "$output"
     check "the workspace is as it was" "changed dir kept removed" "$(ls -A "$w" | paste -sd ' ')"
@@ -152,6 +152,7 @@ teardown_file () {
     check_match "also what git would run" "git would run or obey: \".git/hooks/pre-commit\"" "$output"
     waiting held
     check_match "it is listed" "^$id/files .*$w" "$output"
+    check_match "with how the agent ended" "^    the agent FAILED: exit code 3$" "$output"
     check_match "what changed has its name" "^    changed: \"changed\", \"dir\"$" "$output"
     check_match "and what is gone" "^    deleted: \"dir/in\", \"removed\"$" "$output"
     check_match "and what is new" "^    new: \"a/b/c\", \"su\"$" "$output"
@@ -258,6 +259,7 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 
     waiting held
     check "all of it is listed" 3 "$(grep -c "^$id/" <<< "$output")"
+    check_match "with how the agent ended, also when no files wait" "^$id  the agent ended with exit code 0$" "$output"
     waiting keep "$id"
     check "keep sends it" 0 "$status"
     check "and each is the agent's commit" "$NEW $NEW $NEW $NEW" "$(at one heads/main) $(at one heads/agent/b) $(at one tags/v1) $(at one heads/agent/c)"
@@ -485,6 +487,7 @@ refused () {
     check "the agent ends by itself" "" "$(pgrep -fx "sleep 613")"
     waiting held
     check_match "the files wait" "$w.: 1 new" "$output"
+    check_match "and nobody says how the agent ended" "no receipt: how the agent ended is not known" "$output"
     check "what is left is removed" "" "$(sc ps -aq)"
     check "also its directory" no "$([ -e "$(dirname "$dir")" ] && echo yes || echo no)"
     agent "$p" true

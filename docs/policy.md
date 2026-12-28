@@ -76,8 +76,9 @@ velarx-agent keep ID/files    # bring it into the workspace
 velarx-agent discard ID/files # or forget it
 ```
 
-`held` names up to 20 files of each kind (changed, deleted, new), and counts those in a
-`.git`.  Look for changed tests: an agent can make them pass that way.
+`held` says how the agent ended, names up to 20 files of each kind (changed, deleted,
+new), and counts those in a `.git`.  An exit code of 0 is what the agent says, not that
+the task is done.  Look for changed tests: an agent can make them pass that way.
 
 `keep` changes only what the agent changed.  If you changed any of the same files
 since the run began, it writes nothing and names them; the copy stays, to merge by
