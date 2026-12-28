@@ -7,7 +7,7 @@
 //! agent's: nothing of it is read, neither its objects nor its settings.
 use crate::{receipt, run, Res};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -46,7 +46,7 @@ pub struct Pushed<'a> {
 
 impl Pushed<'_> {
     /// For each of `commits`, which are of one push: some can be the same.
-    pub fn differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<String>>> {
+    pub fn differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<OsString>>> {
         let objects = self.workspace.join(".git/objects");
         if !objects.is_dir() {
             return Err("the workspace is not a git repository".into());
@@ -87,8 +87,8 @@ fn words(out: &[u8]) -> impl Iterator<Item = &[u8]> {
     out.split(|b| *b == 0).filter(|n| !n.is_empty())
 }
 
-fn shown(name: &[u8]) -> String {
-    String::from_utf8_lossy(name).into_owned()
+fn owned(name: &[u8]) -> OsString {
+    OsStr::from_bytes(name).to_owned()
 }
 
 fn told(stderr: &[u8]) -> String {
@@ -143,7 +143,7 @@ impl Git<'_> {
         }
     }
 
-    fn differing(&self, commit: &str) -> Res<Vec<String>> {
+    fn differing(&self, commit: &str) -> Res<Vec<OsString>> {
         let tree = format!("{commit}^{{tree}}");
         self.run(&["read-tree", &tree], Stdio::null())?;
         let changed = [
@@ -154,7 +154,7 @@ impl Git<'_> {
             "--ignore-submodules=all",
         ];
         let mut names: Vec<_> = words(&self.run(&changed, Stdio::null())?)
-            .map(shown)
+            .map(owned)
             .collect();
         names.extend(self.submodules()?);
         names.extend(self.new_files(commit)?);
@@ -165,7 +165,7 @@ impl Git<'_> {
 
     /// The submodules of the commit that have files here: git would look for what
     /// they are in the agent's own repositories, so they count as other files.
-    fn submodules(&self) -> Res<Vec<String>> {
+    fn submodules(&self) -> Res<Vec<OsString>> {
         let all = self.run(&["ls-files", "--stage", "-z"], Stdio::null())?;
         let names = words(&all).filter_map(|entry| {
             let entry = entry.strip_prefix(b"160000 ")?;
@@ -183,12 +183,12 @@ impl Git<'_> {
                 Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             }
         });
-        Ok(full.map(shown).collect())
+        Ok(full.map(owned).collect())
     }
 
     /// The files that are not in the commit, but those that a `.gitignore` of the
     /// commit names.  One that only the copy has does not count: it could hide others.
-    fn new_files(&self, commit: &str) -> Res<Vec<String>> {
+    fn new_files(&self, commit: &str) -> Res<Vec<OsString>> {
         let new = self.run(&["ls-files", "--others", "-z"], Stdio::null())?;
         if new.is_empty() {
             return Ok(Vec::new());
@@ -217,7 +217,7 @@ impl Git<'_> {
         let named = there.run(&check, self.input(&new)?)?;
         let named: BTreeSet<_> = words(&named).collect();
         let new = words(&new).filter(|n| !named.contains(n));
-        Ok(new.map(shown).collect())
+        Ok(new.map(owned).collect())
     }
 
     fn input(&self, names: &[u8]) -> Res<Stdio> {
@@ -316,11 +316,11 @@ mod tests {
             new
         }
 
-        fn differing(&self, commit: &str) -> Res<Vec<String>> {
+        fn differing(&self, commit: &str) -> Res<Vec<OsString>> {
             Ok(self.all_differing(&[commit])?.remove(commit).unwrap())
         }
 
-        fn all_differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<String>>> {
+        fn all_differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<OsString>>> {
             let pushed = Pushed {
                 push: &self.dir.path().join("p"),
                 at: 4,
@@ -371,6 +371,20 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[new.as_str()], [""; 0]);
         assert_eq!(found[c.old.as_str()], ["a"]);
+    }
+
+    #[test]
+    fn names_that_are_no_text_are_not_mixed_up() {
+        let c = Case::new();
+        c.write("a", "agent");
+        let commit = c.push();
+        let names = [b"img-\xfe", b"img-\xff"].map(|n| owned(n));
+        for name in &names {
+            std::fs::write(c.copy().join(name), "x").unwrap();
+        }
+        let found = c.differing(&commit).unwrap();
+        assert_eq!(found, names);
+        assert_eq!(format!("{:?}", found[1]), r#""img-\xFF""#);
     }
 
     #[test]
