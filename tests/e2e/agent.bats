@@ -580,3 +580,19 @@ refused () {
     done
     check "nothing else is left" "" "$(ls "$WORKDIR/state/velarx-agent" | grep "$id.files")"
 }
+
+@test "a push of two names for one commit is compared too" {
+    local id
+    repository names; sed -i '/^in_place/d' "$P"
+    agent "$P" sh -c "export HOME=/tmp GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t
+        echo built > .gitignore; echo A > file; git add .gitignore file; git commit -q -m A
+        echo B > file; git commit -q -a -m B; echo x > built
+        git push -q origin HEAD:main HEAD:refs/tags/v1 HEAD~1:refs/heads/other; true"
+    id=$(receipt 'r["id"]')
+    waiting held
+    check_match "the branch has the files" '^    "refs/heads/main": the same files as those that wait$' "$output"
+    check_match "the tag has them" '^    "refs/tags/v1": the same files as those that wait$' "$output"
+    check_match "the other branch has not" '^    "refs/heads/other": NOT the files that wait: "file"$' "$output"
+    waiting discard "$id"
+    check "discard does it" 0 "$status"
+}

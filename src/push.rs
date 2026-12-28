@@ -10,6 +10,7 @@ use hyper::header::HeaderMap;
 use hyper::Request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -444,7 +445,7 @@ fn compared(id: &str, about: &Path, push: &Waiting) -> String {
     let commits: Vec<_> = push.changes.iter().filter(|c| !c.deletes()).collect();
     let found = files::copy_of(id).and_then(|copy| {
         let (Some((_lock, home, workspace)), false) = (copy, commits.is_empty()) else {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         };
         let body = about.with_extension("push");
         let pushed = compare::Pushed {
@@ -459,7 +460,8 @@ fn compared(id: &str, about: &Path, push: &Waiting) -> String {
     });
     match found {
         Err(e) => format!("    not compared with the files that wait: {e}\n"),
-        Ok(found) => (commits.iter().zip(found))
+        Ok(found) => (commits.iter())
+            .filter_map(|c| Some((c, found.get(c.new.as_str())?)))
             .map(|(c, names)| match names.len() {
                 0 => format!("    {:?}: the same files as those that wait\n", c.name),
                 n => format!(

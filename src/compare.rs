@@ -6,7 +6,7 @@
 //! objects of the user's own repository.  The repository in the copy is the
 //! agent's: nothing of it is read, neither its objects nor its settings.
 use crate::{receipt, run, Res};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -45,8 +45,8 @@ pub struct Pushed<'a> {
 }
 
 impl Pushed<'_> {
-    /// For each of `commits`, which are of one push.
-    pub fn differing(&self, commits: &[&str]) -> Res<Vec<Vec<String>>> {
+    /// For each of `commits`, which are of one push: some can be the same.
+    pub fn differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<String>>> {
         let objects = self.workspace.join(".git/objects");
         if !objects.is_dir() {
             return Err("the workspace is not a git repository".into());
@@ -73,7 +73,13 @@ impl Pushed<'_> {
         });
         let pack = pack.map_err(|e| format!("{}: {e}", self.push.display()))?;
         git.run(&["index-pack", "--stdin", "--fix-thin"], pack.into())?;
-        commits.iter().map(|c| git.differing(c)).collect()
+        let mut found = BTreeMap::new();
+        for commit in commits {
+            if !found.contains_key(commit) {
+                found.insert(*commit, git.differing(commit)?);
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -311,6 +317,10 @@ mod tests {
         }
 
         fn differing(&self, commit: &str) -> Res<Vec<String>> {
+            Ok(self.all_differing(&[commit])?.remove(commit).unwrap())
+        }
+
+        fn all_differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<String>>> {
             let pushed = Pushed {
                 push: &self.dir.path().join("p"),
                 at: 4,
@@ -318,14 +328,14 @@ mod tests {
                 copy: &self.copy(),
                 home: self.dir.path(),
             };
-            let found = pushed.differing(&[commit]);
+            let found = pushed.differing(commits);
             let left = std::fs::read_dir(self.dir.path()).unwrap();
             let left = left.filter(|e| {
                 let name = e.as_ref().unwrap().file_name();
                 name.to_string_lossy().starts_with("look-")
             });
             assert_eq!(left.count(), 0, "nothing of it is left");
-            Ok(found?.remove(0))
+            found
         }
     }
 
@@ -349,6 +359,18 @@ mod tests {
         let run = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(c.copy().join("b"), run).unwrap();
         assert_eq!(c.differing(&commit).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn a_push_can_name_a_commit_more_than_once() {
+        let c = Case::new();
+        c.write("a", "agent");
+        let new = c.push();
+        c.write("built", "an ignored file");
+        let found = c.all_differing(&[&new, &c.old, &new, &c.old]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[new.as_str()], [""; 0]);
+        assert_eq!(found[c.old.as_str()], ["a"]);
     }
 
     #[test]
