@@ -105,9 +105,10 @@ velarx-agent discard ID   # or forget them
 A push has the files of its commit, and the agent may have gone on after it: what
 you try in the copy may not be what is sent.  While the files of the run wait too,
 `held` and `keep` say for each branch or tag whether its commit has the same files,
-or name those that differ.  Both read the commit that would be sent.  It is a
-warning: `keep` goes on.  Files that a `.gitignore` of the commit names do not
-count.  Some differ that are the same to you: those of a submodule or of Git LFS,
+or name those that differ, or why they were not compared.  Both read the commit
+that would be sent.  Look at `held` before you decide: `keep` says it again and
+goes on without a question, whatever it says.  New files that a `.gitignore` of the
+commit names do not count; a file of the commit always does.  Some differ that are the same to you: those of a submodule or of Git LFS,
 those with other line ends, and new ones that only `.git/info/exclude` or a
 `.gitignore` outside the commit names (`.pytest_cache`).  It reads every file: some
 seconds for each push when there are tens of thousands.  It needs git 2.41 or

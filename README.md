@@ -17,6 +17,7 @@ It is new: the policy and the receipt may still change.
 
 You need velarx and what [it needs](https://github.com/velarx-project/velarx#requirements),
 and [gVisor](https://gvisor.dev)'s `runsc` (release-20261130.0 or later) unless the policy says `wall = "container"`.
+To build it you need pkg-config and the development files of OpenSSL too.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl   # or aarch64

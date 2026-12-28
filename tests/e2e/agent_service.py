@@ -3,7 +3,7 @@
 # The service that agent.bats lets a sandbox call: it wants a token, and gives
 # it away in every place an answer has.  /issue/here and /issue/end write and
 # read the FIFOs `here` and `end` beside LOG: so a test knows where an agent is.
-# /leak/say/TEXT answers TEXT, in one chunk.
+# /leak/say/TEXT answers TEXT, in one chunk or, where it has a ~, in more.
 # /git/NAME is the repository NAME beside LOG.
 # An answer is said to be compressed unless the call asks that it is not.
 #   agent_service.py TOKEN LOG   (prints its port)
@@ -87,7 +87,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # (in two chunks: no piece has all of the token)
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        for part in (body, b"") if say else (body[:-9], body[-9:], b""):
+        for part in (*body.split(b"~"), b"") if say else (body[:-9], body[-9:], b""):
             self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
 
     do_POST = do_DELETE = do_GET

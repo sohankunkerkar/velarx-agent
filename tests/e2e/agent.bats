@@ -113,16 +113,22 @@ teardown_file () {
 }
 
 @test "an answer does not show how much of a guess of the secret is right" {
-    local text="some text before it, longer than the secret is" right=${TOKEN:0:9} wrong w
+    local text=some_text_before_it,_longer_than_the_secret_is right=${TOKEN:0:9} wrong w at said
     wrong=${right%?}$([ "${right: -1}" = 0 ] && echo 1 || echo 0)
-    text=${text// /_}
     w=$(workspace)
-    pieces () { tr -d '\r' < "$w/$1"; }
+    # (a line with the size of a piece, then one with the piece)
+    sizes () { tr -d '\r' < "$w/$1" | sed -n 'p;n'; }
+    said () { tr -d '\r' < "$w/$1" | sed -n 'n;p' | tr -d '\n'; }
     agent "$(policy "$w")" sh -c "u=\$VELARX_AGENT_URL/api/leak/say
-        curl -s --raw \$u/$text$right > right; curl -s --raw \$u/$text$wrong > wrong"
-    check "the answer comes in full" "$text$right" "$(pieces right | grep -vxE '[0-9A-F]+' | tr -d '\n')"
-    check "in two pieces and an end" 3 "$(pieces right | grep -cxE '[0-9A-F]+')"
-    check "of the same sizes as another" "$(pieces wrong | grep -xE '[0-9A-F]+')" "$(pieces right | grep -xE '[0-9A-F]+')"
+        curl -s --raw \$u/$text$right > right.1; curl -s --raw \$u/$text$wrong > wrong.1
+        curl -s --raw \$u/$text${right:0:4}~${right:4}~$text > right.2
+        curl -s --raw \$u/$text${wrong:0:4}~${wrong:4}~$text > wrong.2"
+    check "the answer comes in full" "$text$right" "$(said right.1)"
+    check "also one of more pieces" "$text$right$text" "$(said right.2)"
+    check "in two pieces and an end" 3 "$(sizes right.1 | wc -l)"
+    for at in 1 2; do
+        check "$at: of the same sizes as another" "$(sizes wrong.$at)" "$(sizes right.$at)"
+    done
 }
 
 @test "what the agent changed is in the receipt" {
