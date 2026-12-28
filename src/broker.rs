@@ -955,10 +955,14 @@ mod tests {
             flock(&lock, FlockOperation::LockExclusive).unwrap();
             assert!(!leaves(&socket, &listener).unwrap(), "it has the lock");
             let run = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-            drop(lock);
+            flock(&lock, FlockOperation::Unlock).unwrap();
             assert!(!leaves(&socket, &listener).unwrap(), "it is connected");
             listener.accept().await.unwrap();
             drop(run);
+            // (a program that another test starts has a copy of the lock of `leaves`
+            // until its exec)
+            flock(&lock, FlockOperation::LockExclusive).unwrap();
+            flock(&lock, FlockOperation::Unlock).unwrap();
             assert!(leaves(&socket, &listener).unwrap());
             assert!(!socket.exists());
         });
