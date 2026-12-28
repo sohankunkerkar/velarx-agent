@@ -498,14 +498,15 @@ pub fn count(id: &str) -> Res<usize> {
     Ok(waiting(&shelf(id)?)?.len())
 }
 
-/// The pushes that wait, of all runs.
-pub fn list() -> Res<String> {
+/// The pushes that wait, of all runs or of the one `only`.
+pub fn list(only: Option<&str>) -> Res<String> {
     let mut out = String::new();
     let dir = receipt::receipts_dir()?;
     let mut ids: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter_map(|name| name.strip_suffix(".held").map(String::from))
+        .filter(|id| only.is_none_or(|only| only == id))
         .collect();
     ids.sort();
     for id in ids {

@@ -10,6 +10,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
@@ -225,6 +226,58 @@ pub fn ended(home: &Path, after: &tree::Look) -> Res<Option<String>> {
     Ok(Some(kept.told()))
 }
 
+/// The names of what the agent changed.
+#[derive(Default)]
+struct Sorted<'a> {
+    changed: Vec<&'a str>,
+    deleted: Vec<&'a str>,
+    new: Vec<&'a str>,
+    /// Git's own.
+    git: Vec<&'a str>,
+    /// Not all is in the record.
+    more: bool,
+}
+
+impl Sorted<'_> {
+    /// A line for each kind, with all names if it is for the run `only`.
+    fn told(&self, id: &str, only: bool) -> String {
+        let limit = if only { usize::MAX } else { NAMES };
+        let mut kinds = vec![
+            ("changed", &self.changed),
+            ("deleted", &self.deleted),
+            ("new", &self.new),
+        ];
+        if only {
+            kinds.push(("in .git", &self.git));
+        }
+        let mut out = String::new();
+        for (kind, names) in kinds.iter().filter(|(_, names)| !names.is_empty()) {
+            let first: Vec<_> = names.iter().take(limit).map(|n| quoted(n)).collect();
+            out += &format!("    {kind}: {}", first.join(", "));
+            if names.len() > limit {
+                let more = names.len() - limit;
+                out += &format!(" and {more} MORE (velarx-agent held {id})");
+            }
+            out.push('\n');
+        }
+        if self.more {
+            out += "    and what is not recorded: there are too many files\n";
+        }
+        out
+    }
+}
+
+/// A name of `tree`, for the user.
+fn quoted(name: &str) -> String {
+    match tree::path_of(name) {
+        path if path.as_os_str().is_empty() => "\".\"".into(),
+        path => format!("{path:?}"),
+    }
+}
+
+/// How many names of a kind are shown.
+const NAMES: usize = 20;
+
 /// A copy that waits, and what the agent changed in it.
 struct Kept {
     home: PathBuf,
@@ -287,23 +340,48 @@ impl Kept {
         })
     }
 
-    /// (a name in it is the agent's: `tree` made it safe for a terminal)
-    fn told(&self) -> String {
-        let (mut new, mut gone, mut other) = (0, 0, 0);
+    /// What the agent changed.  A new or deleted directory is not named when what was
+    /// in it is.
+    fn sorted(&self) -> Sorted<'_> {
+        let parents: BTreeSet<_> = self.changed.keys().flat_map(|n| above(n)).collect();
+        let mut out = Sorted::default();
         for (name, what) in &self.changed {
-            match (what.as_str(), self.about.before.contains_key(name)) {
-                ("deleted", _) => gone += 1,
-                (_, false) => new += 1,
-                _ => other += 1,
+            let before = self.about.before.get(name);
+            let gone = what == "deleted";
+            let dir = is_dir(if gone { before } else { Some(what) });
+            if name == REST {
+                out.more = true;
+            } else if name.split('/').any(|part| part == ".git") {
+                out.git.push(name);
+            } else if dir && (gone || before.is_none()) && parents.contains(name.as_str()) {
+                continue;
+            } else if gone {
+                out.deleted.push(name);
+            } else if before.is_none() {
+                out.new.push(name);
+            } else {
+                out.changed.push(name);
             }
         }
+        out
+    }
+
+    /// (a name in it is the agent's: `tree` made it safe for a terminal)
+    fn told(&self) -> String {
+        let sorted = self.sorted();
         let mut out = format!(
-            "{:?}: {new} new, {other} changed, {gone} deleted",
-            self.about.workspace
+            "{:?}: {} new, {} changed, {} deleted",
+            self.about.workspace,
+            sorted.new.len(),
+            sorted.changed.len(),
+            sorted.deleted.len()
         );
+        if !sorted.git.is_empty() {
+            out += &format!(", and {} in .git", sorted.git.len());
+        }
         let traps: Vec<_> = (self.changed.iter())
             .filter(|(name, what)| *what != "deleted" && !is_dir(Some(what)) && runs(name))
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| quoted(name))
             .collect();
         if !traps.is_empty() {
             out += &format!("; git would run or obey: {}", some(&traps));
@@ -493,7 +571,7 @@ fn closed(now: &Tree, todo: &[(&str, &str)]) -> Tree {
 }
 
 /// The first of many names.
-fn some(names: &[&str]) -> String {
+fn some<S: Borrow<str>>(names: &[S]) -> String {
     let more = names.len().saturating_sub(8);
     let first = names[..names.len() - more].join(" ");
     match more {
@@ -625,7 +703,7 @@ impl Drop for Stage {
 }
 
 /// The copies that wait, of all runs.
-pub fn list() -> Res<String> {
+pub fn list(only: Option<&str>) -> Res<String> {
     let dir = receipt::receipts_dir()?;
     let mut homes: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -636,13 +714,17 @@ pub fn list() -> Res<String> {
     let mut out = String::new();
     for home in homes {
         let id = home.file_stem().unwrap_or_default().display().to_string();
+        if only.is_some_and(|only| only != id) {
+            continue;
+        }
         // (one that cannot be read does not hide the others)
         out += &match open(&id) {
             Ok(None) => continue,
             Err(e) => format!("{id}/files  {e}\n"),
             Ok(Some((_lock, kept))) => format!(
-                "{id}/files  {}\n    diff -r {:?} {:?}\n",
+                "{id}/files  {}\n{}    diff -r {:?} {:?}\n",
                 kept.told(),
+                kept.sorted().told(&id, only.is_some()),
                 kept.about.workspace,
                 tree_of(&home)
             ),
@@ -880,6 +962,62 @@ mod tests {
         std::fs::set_permissions(&closed, Permissions::from_mode(0o0)).unwrap();
         forget(&c.home).unwrap();
         assert!(!c.home.exists());
+    }
+
+    #[test]
+    fn what_changed_is_named() {
+        let c = case();
+        for (name, text) in [
+            ("old", "new"),
+            ("made/deep/a", "x"),
+            ("made/b\u{202e}\n\"", "x"),
+            (".git/hooks/x", "x"),
+            (".a/.git/x", "x"),
+            (".gitignore", "x"),
+        ] {
+            std::fs::create_dir_all(c.copy.join(name).parent().unwrap()).unwrap();
+            std::fs::write(c.copy.join(name), text).unwrap();
+        }
+        std::fs::remove_file(c.copy.join("gone")).unwrap();
+        std::fs::remove_dir_all(c.copy.join("dir")).unwrap();
+        std::fs::create_dir(c.copy.join("empty")).unwrap();
+        let kept = Kept::of(&c.home, None).unwrap();
+        assert_eq!(
+            kept.sorted().told("1", false),
+            r#"    changed: "old"
+    deleted: "dir/in", "gone"
+    new: ".gitignore", "empty", "made/b\u{202e}\n\"", "made/deep/a"
+"#
+        );
+        let told = kept.told();
+        let counts =
+            ": 4 new, 1 changed, 2 deleted, and 5 in .git; git would run or obey: \".git/hooks/x\"";
+        assert!(told.contains(counts), "{told}");
+
+        for n in 0..30 {
+            std::fs::write(c.copy.join(format!("many{n}")), "x").unwrap();
+        }
+        std::fs::set_permissions(&c.copy, Permissions::from_mode(0o711)).unwrap();
+        let kept = Kept::of(&c.home, None).unwrap();
+        let told = kept.sorted().told("1", false);
+        assert!(
+            told.contains(" and 14 MORE (velarx-agent held 1)\n"),
+            "{told}"
+        );
+        assert!(told.starts_with("    changed: \".\", \"old\"\n"), "{told}");
+        let told = kept.sorted().told("1", true);
+        assert!(
+            told.contains("\"many9\"") && !told.contains("MORE"),
+            "{told}"
+        );
+        assert!(
+            told.contains("    in .git: \".a/.git\", \".a/.git/x\""),
+            "{told}"
+        );
+
+        let mut kept = kept;
+        kept.changed.insert(REST.into(), format!("{MISSING}: full"));
+        assert!(kept.sorted().told("1", false).contains("not recorded"));
     }
 
     #[test]

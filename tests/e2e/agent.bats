@@ -149,9 +149,16 @@ teardown_file () {
     check "the workspace is as it was" "changed dir kept removed" "$(ls -A "$w" | paste -sd ' ')"
     check "the receipt has what changed" True "$(receipt 'r["workspace"]["/removed"] == "deleted" and "/a/b/c" in r["workspace"] and not r["in_place"]')"
     check_match "the user is told" "files that wait for you: .* 2 deleted.*keep $id" "$output"
-    check_match "also what git would run" "git would run or obey: /.git/hooks/pre-commit" "$output"
+    check_match "also what git would run" "git would run or obey: \".git/hooks/pre-commit\"" "$output"
     waiting held
     check_match "it is listed" "^$id/files .*$w" "$output"
+    check_match "what changed has its name" "^    changed: \"changed\", \"dir\"$" "$output"
+    check_match "and what is gone" "^    deleted: \"dir/in\", \"removed\"$" "$output"
+    check_match "and what is new" "^    new: \"a/b/c\", \"su\"$" "$output"
+    waiting held "$id"
+    check_match "all names, for one run" "^    in .git: \".git\", \".git/hooks\", \".git/hooks/pre-commit\"$" "$output"
+    waiting held 0123456789abcdef
+    check_match "and nothing for another" "nothing of 0123456789abcdef waits" "$output"
     waiting keep "$id/files"
     check "keep brings it" 0 "$status"
     check "the changed file" new "$(cat "$w/changed")"

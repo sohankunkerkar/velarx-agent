@@ -71,9 +71,13 @@ when it was killed.
 
 ```sh
 velarx-agent held             # what waits, of all runs, and how to compare it
+velarx-agent held ID          # of one run, with the names of all files
 velarx-agent keep ID/files    # bring it into the workspace
 velarx-agent discard ID/files # or forget it
 ```
+
+`held` names up to 20 files of each kind (changed, deleted, new), and counts those in a
+`.git`.  Look for changed tests: an agent can make them pass that way.
 
 `keep` changes only what the agent changed.  If you changed any of the same files
 since the run began, it writes nothing and names them; the copy stays, to merge by
