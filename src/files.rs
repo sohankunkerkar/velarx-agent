@@ -193,6 +193,10 @@ fn forget(home: &Path) -> Res<()> {
 /// After a run without a receipt: the copy goes if no agent ran in it, or nothing in
 /// it is changed.
 pub fn settle(home: &Path) -> Res<()> {
+    // (the run looked at it already, and the user may want it now)
+    if waits(home) && home.with_extension("json").exists() {
+        return Ok(());
+    }
     // (else the user is at work with it, or it is gone)
     let Ok(Some(_lock)) = lock(home) else {
         return Ok(());
@@ -860,6 +864,21 @@ mod tests {
         std::fs::set_permissions(&closed, Permissions::from_mode(0o0)).unwrap();
         forget(&c.home).unwrap();
         assert!(!c.home.exists());
+    }
+
+    #[test]
+    fn a_copy_of_a_run_with_a_receipt_is_left_to_the_user() {
+        let c = case();
+        let receipt = c.home.with_extension("json");
+        std::fs::write(&receipt, "").unwrap();
+        let lock = lock(&c.home).unwrap();
+        settle(&c.home).unwrap();
+        drop(lock);
+        for name in ["old", "gone"] {
+            std::fs::write(c.copy.join(name), "old").unwrap();
+        }
+        settle(&c.home).unwrap();
+        assert!(waits(&c.home));
     }
 
     #[test]
