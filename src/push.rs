@@ -16,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -280,7 +281,7 @@ pub struct Target<'a> {
 /// Where the pushes of one run wait.
 pub struct Shelf {
     dir: PathBuf,
-    used: AtomicUsize,
+    used: Arc<AtomicUsize>,
 }
 
 /// (removed again unless all of it is there)
@@ -288,6 +289,33 @@ struct Part(PathBuf);
 impl Drop for Part {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What a push takes of the room, given back unless it is saved.
+struct Room {
+    used: Arc<AtomicUsize>,
+    size: usize,
+}
+
+impl Room {
+    fn take(&mut self, size: usize) -> Result<(), &'static str> {
+        self.size += size;
+        if self.used.fetch_add(size, Ordering::Relaxed) + size > HELD {
+            return Err("the pushes that wait take too much room");
+        }
+        Ok(())
+    }
+
+    /// What it was taken for is saved.
+    fn stays(mut self) {
+        self.size = 0;
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -303,18 +331,12 @@ impl Shelf {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            used: AtomicUsize::new(0),
+            used: Arc::default(),
         }
-    }
-
-    fn take(&self, size: usize) -> Result<(), &'static str> {
-        if self.used.fetch_add(size, Ordering::Relaxed) + size > HELD {
-            return Err("the pushes that wait take too much room");
-        }
-        Ok(())
     }
 
     /// Save a push as number `call`, once `record` has its hash: the answer.
+    /// (The disk can be slow, and all runs have one broker.)
     pub async fn hold(
         &self,
         call: u64,
@@ -325,18 +347,35 @@ impl Shelf {
     ) -> Result<Vec<u8>, &'static str> {
         const FAILED: &str = "the push cannot be saved";
         let answer = (list.answer()).ok_or("the push waits for no answer: it cannot be held")?;
-        self.take(list.read.len())?;
-        crate::private_dir(&self.dir).map_err(|_| FAILED)?;
-        let part = Part(self.dir.join(format!("{call}.part")));
-        let mut file = new_file(&part.0).map_err(|_| FAILED)?;
+        let mut room = Room {
+            used: self.used.clone(),
+            size: 0,
+        };
+        room.take(list.read.len())?;
         let mut hash = Sha256::new_with_prefix(&list.read);
-        file.write_all(&list.read).map_err(|_| FAILED)?;
+        let (dir, start) = (self.dir.clone(), list.read.clone());
+        let begun = broker::blocking(move || {
+            let part = Part(dir.join(format!("{call}.part")));
+            let new = || {
+                crate::private_dir(&dir).map_err(std::io::Error::other)?;
+                new_file(&part.0)
+            };
+            // (`keep` and `discard` remove the directory with the last push)
+            let mut file = new().or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => new(),
+                _ => Err(e),
+            })?;
+            file.write_all(&start)?;
+            Ok((part, file))
+        });
+        let (part, mut file) = begun.await.map_err(|_| FAILED)?;
         while let Some(frame) = rest.frame().await {
             let frame = frame.map_err(|_| "the push is not complete")?;
             let data = frame.into_data().unwrap_or_default();
-            self.take(data.len())?;
+            room.take(data.len())?;
             hash.update(&data);
-            file.write_all(&data).map_err(|_| FAILED)?;
+            let written = broker::blocking(move || file.write_all(&data).map(|()| file));
+            file = written.await.map_err(|_| FAILED)?;
         }
         let sha256 = hex::encode(hash.finalize());
         let waiting = Waiting {
@@ -351,16 +390,42 @@ impl Shelf {
             sha256,
         };
         let text = serde_json::to_vec(&waiting).map_err(|_| FAILED)?;
-        self.take(EACH.max(text.len()))?;
+        room.take(EACH.max(text.len()))?;
         let about = Part(self.dir.join(format!("{call}.about")));
-        (new_file(&about.0).and_then(|mut f| f.write_all(&text))).map_err(|_| FAILED)?;
+        let path = about.0.clone();
+        let synced = broker::blocking(move || {
+            let mut f = new_file(&path)?;
+            f.write_all(&text)?;
+            f.sync_all()?;
+            file.sync_all()
+        });
+        synced.await.map_err(|_| FAILED)?;
         if !record(&waiting.sha256) {
             return Err("the record cannot be written, or is full");
         }
-        std::fs::rename(&part.0, self.dir.join(format!("{call}.push")))
-            // (last: a push is there when this file is)
-            .and_then(|()| std::fs::rename(&about.0, self.dir.join(format!("{call}.json"))))
-            .map_err(|_| FAILED)?;
+        let dir = self.dir.clone();
+        let saved = broker::blocking(move || {
+            let (push, json) = (format!("{call}.push"), format!("{call}.json"));
+            let (push, json) = (dir.join(push), dir.join(json));
+            let all = || -> std::io::Result<()> {
+                std::fs::rename(&part.0, &push)?;
+                // (last: a push is there when this file is)
+                std::fs::rename(&about.0, &json)?;
+                for dir in [Some(dir.as_path()), dir.parent()].into_iter().flatten() {
+                    std::fs::File::open(dir)?.sync_all()?;
+                }
+                Ok(())
+            };
+            all().inspect_err(|_| {
+                for file in [&json, &push] {
+                    let _ = std::fs::remove_file(file);
+                }
+            })?;
+            // (also when the agent does not wait for the answer)
+            room.stays();
+            Ok(())
+        });
+        saved.await.map_err(|_| FAILED)?;
         Ok(answer)
     }
 }
@@ -1010,6 +1075,25 @@ mod tests {
             assert_eq!(either(&good), None);
         }
         assert!(told(&merges).ends_with("with the options [\"merge\"]"));
+    }
+
+    #[test]
+    fn a_push_that_is_not_saved_takes_no_room() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let room = || Room {
+            used: used.clone(),
+            size: 0,
+        };
+        let mut one = room();
+        one.take(HELD).unwrap();
+        assert!(room().take(1).is_err());
+        assert_eq!(used.load(Ordering::Relaxed), HELD);
+        drop(one);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        let mut one = room();
+        one.take(HELD).unwrap();
+        one.stays();
+        assert_eq!(used.load(Ordering::Relaxed), HELD);
     }
 
     #[test]
