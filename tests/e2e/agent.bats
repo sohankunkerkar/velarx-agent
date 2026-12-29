@@ -331,6 +331,35 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     check_match "and the push still waits" "$id" "$output"
 }
 
+@test "a run whose receipt cannot be written says what it sent" {
+    repository five
+    mkdir -p "$WORKDIR/badkey/velarx-agent"; echo none > "$WORKDIR/badkey/velarx-agent/key.pem"
+    local AGENT=(env XDG_CONFIG_HOME="$WORKDIR/badkey" "${AGENT[@]}")
+    agent "$P" sh -c 'export HOME=/tmp; git push origin HEAD:agent/a; git push origin HEAD:main'
+    check "it is an error" 125 "$status"
+    check_match "the user is told what went out" "sent already: refs/heads/agent/a" "$output"
+    check_match "and that more waits" "no receipt .velarx-agent held has what it left" "$output"
+}
+
+@test "a run whose engine is killed says what it sent" {
+    repository six
+    sed -i 's#^allow = \[#&"GET /issue/*", #' "$P"
+    "${AGENT[@]}" "$P" -- sh -c 'export HOME=/tmp; git push origin HEAD:agent/a; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 600' > "$WORKDIR/first.log" 2>&1 3>&- &
+    local first=$!
+    timeout 60 cat "$WORKDIR/here" > /dev/null || e2e_die "the run does not start: $(cat "$WORKDIR/first.log")"
+    pkill -KILL -P "$first" || e2e_die "no engine to kill"
+    wait "$first"
+    check "it fails" 125 "$?"
+    check_match "the user is told what went out" "sent already: refs/heads/agent/a" "$(cat "$WORKDIR/first.log")"
+}
+
+@test "a state directory that is no full path does not count" {
+    local w; w=$(workspace)
+    run env "${ENV[@]}" XDG_STATE_HOME= HOME="$w" sh -c 'cd "$HOME" && exec "$0" held' "$BIN/velarx-agent"
+    check "it works" 0 "$status"
+    check "in the home directory" .local "$(ls -A "$w")"
+}
+
 @test "pushes that wait are sent in their order, and none after one that is refused" {
     local id old
     repository four; old=$(at four heads/main)

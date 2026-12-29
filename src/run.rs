@@ -312,6 +312,24 @@ fn numbers(guards: &[PathBuf]) -> BTreeSet<(u64, u64)> {
         .collect()
 }
 
+/// What the user is told of the pushes in the record of the calls.
+fn pushes(calls: &Path) -> String {
+    let [sent, unknown] = match receipt::pushed(calls) {
+        Ok(refs) => refs.map(|refs| refs.join(", ")),
+        Err(e) => return format!("velarx-agent: which pushes were sent is not known: {e}\n"),
+    };
+    let mut out = String::new();
+    if !sent.is_empty() {
+        out += &format!("velarx-agent: pushes sent already: {sent}\n");
+    }
+    if !unknown.is_empty() {
+        out += &format!(
+            "velarx-agent: pushes that may have been sent (look at the server): {unknown}\n"
+        );
+    }
+    out
+}
+
 /// Refuse a workspace that others can enter: a setuid file the agent makes there
 /// would run as this user for them. (The agent can open the workspace itself,
 /// but nothing above it.)
@@ -620,6 +638,7 @@ pub fn run(options: &Options) -> Res<i32> {
     let mut tell = |what: u8| control.write_all(&[what]).map_err(|e| e.to_string());
     // (nobody else would remove the sandbox then)
     let lost = |e: String| {
+        eprint!("{}", pushes(&calls));
         drop(held.take());
         let what = match broker::clean(&ask, true) {
             true => "is stopped".into(),
@@ -647,8 +666,12 @@ pub fn run(options: &Options) -> Res<i32> {
     tell(broker::ENDED)
         .and_then(|()| hear("done"))
         .map_err(lost)?;
+    let pushed = pushes(&calls);
     // (killed itself, and the agent may go on: the broker ends and tidies it)
-    let code = (status.code()).ok_or("the sandbox was killed: no receipt")?;
+    let code = status.code().ok_or_else(|| {
+        eprint!("{pushed}");
+        "the sandbox was killed: no receipt"
+    })?;
     let after = (work.as_deref()).map(|dir| tree::look(dir, true, before.as_ref()));
 
     let info = Command::new(&velarx[0])
@@ -657,7 +680,10 @@ pub fn run(options: &Options) -> Res<i32> {
         .args(&velarx[1..])
         .args(["container", "inspect", &name])
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            eprint!("{pushed}");
+            e.to_string()
+        })?;
     // (without a receipt the broker keeps the record of the calls)
     let written = receipt::write(&receipt::Facts {
         id: &id,
@@ -670,8 +696,11 @@ pub fn run(options: &Options) -> Res<i32> {
         calls: &calls,
         before: before.map(|look| look.tree),
         after: after.as_ref().map(|look| &look.tree),
+    });
+    let written = written.map_err(|e| {
+        eprint!("{pushed}");
+        format!("{e}: no receipt (velarx-agent held has what it left)")
     })?;
-    let pushed = receipt::pushed(&calls);
     let files = match (&home, &after) {
         (Some(home), Some(after)) => files::ended(home, after),
         _ => Ok(None),
@@ -682,13 +711,7 @@ pub fn run(options: &Options) -> Res<i32> {
         broker::clean(&ask, false);
     }
     eprintln!("velarx-agent: receipt {}", written.display());
-    let [sent, unknown] = pushed.map(|refs| refs.join(", "));
-    if !sent.is_empty() {
-        eprintln!("velarx-agent: pushes sent already: {sent}");
-    }
-    if !unknown.is_empty() {
-        eprintln!("velarx-agent: pushes that may have been sent (look at the server): {unknown}");
-    }
+    eprint!("{pushed}");
     match files {
         Ok(None) => {}
         Ok(Some(told)) => eprintln!(
