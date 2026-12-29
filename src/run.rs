@@ -659,8 +659,12 @@ pub fn run(options: &Options) -> Res<i32> {
         broker::clean(&ask, false);
     }
     eprintln!("velarx-agent: receipt {}", written.display());
-    if !pushed.is_empty() {
-        eprintln!("velarx-agent: pushes sent already: {}", pushed.join(", "));
+    let [sent, unknown] = pushed.map(|refs| refs.join(", "));
+    if !sent.is_empty() {
+        eprintln!("velarx-agent: pushes sent already: {sent}");
+    }
+    if !unknown.is_empty() {
+        eprintln!("velarx-agent: pushes that may have been sent (look at the server): {unknown}");
     }
     match files {
         Ok(None) => {}

@@ -128,7 +128,7 @@ server refuses, as it does when the branch has changed since.  Of two pushes tha
 change a ref from the same commit only the later is sent, when it changes all
 the refs of the other.  `discard` undoes
 nothing: a push that went through at once, and what it started on the server,
-stays; the end of the run names what was sent.  What waits is in `ID.held` beside the
+stays; the end of the run names what was sent, and what may have been.  What waits is in `ID.held` beside the
 receipts, without the secret, up to 256 MiB for a run.
 
 Only `git push` waits.  Every other call that a rule allows is sent at once: a

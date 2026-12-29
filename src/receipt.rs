@@ -9,7 +9,7 @@ use openssl::pkey::{PKey, Private};
 use openssl::sign::{Signer, Verifier};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -64,21 +64,25 @@ fn calls(log: &str) -> Vec<Value> {
     out
 }
 
-/// The refs of the pushes that were sent and that no service refused as a whole:
-/// it may still have refused a ref.
-pub fn pushed(log: &Path) -> Vec<String> {
+/// The refs of the pushes that a service took (it may still have refused a ref), and
+/// of those that it may have taken: its answer does not say.
+pub fn pushed(log: &Path) -> [Vec<String>; 2] {
     let log = std::fs::read(log).unwrap_or_default();
-    let mut refs: Vec<_> = calls(&String::from_utf8_lossy(&log))
-        .iter()
-        .filter(|call| call.get("held").is_none())
-        .filter(|call| !(400..500).contains(&call["status"].as_u64().unwrap_or(0)))
-        .filter_map(|call| call["push"].as_array())
-        .flatten()
-        .filter_map(|change| change["ref"].as_str().map(String::from))
-        .collect();
-    refs.sort();
-    refs.dedup();
-    refs
+    let calls = calls(&String::from_utf8_lossy(&log));
+    let refs = |wanted: fn(u64) -> bool| {
+        let refs: BTreeSet<_> = (calls.iter())
+            .filter(|call| call.get("held").is_none())
+            .filter(|call| wanted(call["status"].as_u64().unwrap_or(0)))
+            .filter_map(|call| call["push"].as_array())
+            .flatten()
+            .filter_map(|change| change["ref"].as_str().map(String::from))
+            .collect();
+        refs.into_iter().collect()
+    };
+    [
+        refs(|status| (200..300).contains(&status)),
+        refs(|status| !(200..300).contains(&status) && !(400..500).contains(&status)),
+    ]
 }
 
 fn home(var: &str, default: &str) -> Res<PathBuf> {
@@ -260,6 +264,25 @@ mod tests {
         );
         let want = json!({"call": 1, "push": [7], "held": "x", "status": 200});
         assert_eq!(got, [want]);
+    }
+
+    #[test]
+    fn a_push_was_sent_only_when_the_service_says_so() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        for (end, sent, unknown) in [
+            ("{\"end\":1,\"is\":200}\n", 1, 0),
+            ("{\"end\":1,\"is\":403}\n", 0, 0),
+            ("{\"end\":1,\"is\":502}\n", 0, 1),
+            ("", 0, 1),
+        ] {
+            let push = "{\"call\":1}\n{\"end\":1,\"push\":[{\"ref\":\"a\"}]}\n";
+            std::fs::write(log.path(), format!("{push}{end}")).unwrap();
+            assert_eq!(
+                pushed(log.path()).map(|refs| refs.len()),
+                [sent, unknown],
+                "{end}"
+            );
+        }
     }
 
     #[test]
