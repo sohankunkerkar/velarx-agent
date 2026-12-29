@@ -528,6 +528,7 @@ pub fn run(options: &Options) -> Res<i32> {
 
     // (looked at now that no other run can change it)
     let held = Cell::new(None);
+    let at_work = Cell::new(None);
     let before = match (&p.workspace, &home) {
         (Some(real), Some(home)) => {
             plain(real)?;
@@ -541,6 +542,7 @@ pub fn run(options: &Options) -> Res<i32> {
         (Some(real), None) => {
             plain(real)?;
             closed(real)?;
+            at_work.set(Some(files::at_work(real)?));
             Some(look(real)?)
         }
         _ => None,

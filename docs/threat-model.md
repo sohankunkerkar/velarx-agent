@@ -16,7 +16,9 @@ the policy.
 ## The workspace
 
 The agent works in a copy.  `velarx-agent keep` brings what it changed into the
-workspace, through no link, and writes nothing if you changed any of it too.
+workspace, through no link, and writes nothing if you changed any of it too.  (It
+looks again right before it writes; what an editor saves in that very moment can
+still be lost.)
 Look at it first: a program, a build file or a git hook that the agent wrote runs
 as you once you use it.  Hooks and settings of git are named; others are not.
 
