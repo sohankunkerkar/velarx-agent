@@ -304,6 +304,26 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     check_match "and the push still waits" "$id" "$output"
 }
 
+@test "pushes that wait are sent in their order, and none after one that is refused" {
+    local id old
+    repository four; old=$(at four heads/main)
+    agent "$P" sh -c 'export HOME=/tmp GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t
+        git push origin HEAD:main; git push origin HEAD:refs/tags/v1; git commit -q --allow-empty -m third; git push origin HEAD:main HEAD:refs/tags/v2'
+    id=$(receipt 'r["id"]')
+    git -C "$WORKDIR/four.git" tag v1 "$old"
+    waiting keep "$id"
+    check "the second is refused" 125 "$status"
+    check "the third, which has the first in it, is not sent" "$old" "$(at four heads/main)$(at four tags/v2)"
+    waiting held
+    check "all three still wait" 3 "$(grep -c "^$id/[0-9]" <<< "$output")"
+    git -C "$WORKDIR/four.git" tag -d v1 > /dev/null
+    waiting keep "$id"
+    check "now they are sent" 0 "$status"
+    check "in their order" "v1 v2" "$(sed -n 's#^sent .*refs/tags/\(v[12]\)".*#\1#p' <<< "$output" | paste -sd ' ')"
+    check "the tag is on the first commit" "$NEW" "$(at four tags/v1)"
+    check "main is on the last" "$(at four tags/v2)" "$(at four heads/main)"
+}
+
 @test "no trap stays in the workspace" {
     local w; w=$(workspace)
     agent "$(policy "$w")" sh -c 'cp /bin/true su; chmod 6755 su; mkdir shut; echo x > shut/in; chmod 0 shut'

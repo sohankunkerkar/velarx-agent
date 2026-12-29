@@ -613,13 +613,9 @@ pub fn keep(name: &str) -> Res<()> {
         .build()
         .map_err(|e| e.to_string())?;
     while !pushes.is_empty() {
-        let mut between = Vec::new();
-        // (the last one that does what the first would)
-        let first = &pushes[0].1;
-        let at = pushes
-            .iter()
-            .rposition(|(_, p)| replaces(p, first))
-            .unwrap_or(0);
+        // (the first that no later one does the work of)
+        let needed = |i: &usize| !(pushes[i + 1..].iter()).any(|(_, p)| replaces(p, &pushes[*i].1));
+        let at = (0..pushes.len()).find(needed).unwrap_or(0);
         let (about, push) = pushes.remove(at);
         let body = about.with_extension("push");
         let data = std::fs::read(&body).map_err(|e| format!("{}: {e}", body.display()))?;
@@ -628,15 +624,17 @@ pub fn keep(name: &str) -> Res<()> {
         println!("sent {}", told(&push));
         remove(&about).map_err(|e| format!("sent, but {} stays: {e}", about.display()))?;
         let later = pushes.split_off(at);
-        for (path, old) in std::mem::replace(&mut pushes, later) {
+        let mut left = Vec::new();
+        for (path, old) in pushes {
             if replaces(&push, &old) {
                 remove(&path).map_err(|e| format!("sent, but {} stays: {e}", path.display()))?;
                 println!("replaced by it: {}", told(&old));
             } else {
-                between.push((path, old));
+                left.push((path, old));
             }
         }
-        pushes.splice(0..0, between);
+        left.extend(later);
+        pushes = left;
     }
     Ok(())
 }
