@@ -568,10 +568,11 @@ impl Kept {
         let done = self.write(&root, &stage, &todo);
         drop(stage);
         for (name, was) in &work.opened {
-            // (one that gets a new mode has it, unless this failed)
-            if done.is_err() || !todo.iter().any(|(n, _)| n == name) {
-                let _ = set_mode(&root, name, was);
-            }
+            // (its new mode, if the agent gave it one: a keep that was stopped may have set
+            // it.  A directory that both made is the user's.)
+            let new = (self.changed.get(name))
+                .filter(|_| done.is_ok() && self.about.before.contains_key(name));
+            let _ = set_mode(&root, name, new.unwrap_or(was));
         }
         done.map_err(|(name, e)| format!("written in part, up to {name}: {e} (keep it again)"))?;
         // (the copy goes now)
@@ -1225,6 +1226,26 @@ mod tests {
         assert_eq!(c.work.join("dir").metadata().unwrap().mode() & 0o777, 0o555);
         set(&c.work.join("dir"), 0o755);
         set(&c.copy.join("dir"), 0o755);
+    }
+
+    #[test]
+    fn a_new_mode_of_a_closed_directory_stays_when_it_is_kept_again() {
+        let c = case();
+        let set = |p: &Path, m| std::fs::set_permissions(p, Permissions::from_mode(m)).unwrap();
+        std::fs::write(c.copy.join("dir/new"), "x").unwrap();
+        let mut about: About =
+            serde_json::from_slice(&std::fs::read(about_of(&c.home)).unwrap()).unwrap();
+        (about.before).insert("/dir".into(), "directory mode 0555".into());
+        write_whole(&about_of(&c.home), &serde_json::to_vec(&about).unwrap()).unwrap();
+        set(&c.copy.join("dir"), 0o755);
+        set(&c.work.join("dir"), 0o555);
+        // (the second time as after one that was stopped at its end)
+        for _ in 0..2 {
+            c.keep().unwrap();
+            assert!(c.home.join("applying.json").exists());
+            assert_eq!(c.read("dir/new"), "x");
+            assert_eq!(c.work.join("dir").metadata().unwrap().mode() & 0o777, 0o755);
+        }
     }
 
     #[test]
