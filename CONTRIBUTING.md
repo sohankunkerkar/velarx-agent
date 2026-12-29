@@ -7,7 +7,12 @@ make test-e2e VELARX_BINDIR=DIR   # DIR has velarx, velarx-dir and velarx-monito
 ```
 
 The end to end tests need a kernel that velarx runs on rootless and a user
-manager; CI does not run them, so say in the pull request that you did.
+manager.  CI runs them in a Fedora virtual machine.  On one of your own, `tests/ci-e2e.sh
+setup` installs what they need (with sudo), `tests/ci-e2e.sh velarx` builds
+velarx, and `tests/ci-e2e.sh test` runs them.
+
+`total-success` is the check that has to pass.  Every night CI also runs with
+velarx's main, to see early what a new velarx breaks.
 
 * One focused change per commit, which builds and passes the tests of its area.
   The message is `area: what, in plain words`, with the reason.

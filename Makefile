@@ -8,7 +8,7 @@ MUSL = $(shell rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1-unknown-linux-musl/p
 # Where velarx, velarx-dir and velarx-monitor are, for the end to end tests.
 VELARX_BINDIR ?= /usr/bin
 
-.PHONY: all build test test-e2e clippy fmt fmt-check audit install help
+.PHONY: all build test test-e2e clippy fmt fmt-check audit check-dco check-spdx velarx-main install help
 all: build
 
 build: ## velarx-agent and its relay (rustup target add MACHINE-unknown-linux-musl)
@@ -33,6 +33,16 @@ fmt-check:
 
 audit: ## the licenses, the sources and the advisories (cargo-deny)
 	$(CARGO) deny check
+
+check-dco: ## each commit after BASE is signed off
+	tests/check-dco.sh $(BASE)
+
+check-spdx: ## each file has its license line
+	@files=$$(git grep -L 'SPDX-License-Identifier: Apache-2.0' -- . ':!LICENSE' ':!NOTICE' ':!Cargo.lock' ':!.gitignore'); \
+	[ $$? -le 1 ] && [ -z "$$files" ] || { echo "no license line: $$files" >&2; exit 1; }
+
+velarx-main: ## use velarx's main instead of the commit in Cargo.toml
+	sed -i 's/rev = "[0-9a-f]*"/branch = "main"/' Cargo.toml
 
 install:
 	install -D -m 0755 -t $(DESTDIR)$(PREFIX)/bin $(TARGETDIR)/release/velarx-agent $(TARGETDIR)/release/velarx-agent-relay
