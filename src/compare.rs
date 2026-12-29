@@ -49,7 +49,10 @@ impl Pushed<'_> {
     pub fn differing<'c>(&self, commits: &[&'c str]) -> Res<BTreeMap<&'c str, Vec<OsString>>> {
         let objects = self.workspace.join(".git/objects");
         if !objects.is_dir() {
-            return Err("the workspace is not a git repository".into());
+            return Err(match objects.parent().is_some_and(Path::is_file) {
+                true => "the workspace is a linked git worktree or a submodule".into(),
+                false => "the workspace is not a git repository".into(),
+            });
         }
         let scratch = Scratch(self.home.join(format!("look-{}", receipt::random_id()?)));
         crate::private_dir(&scratch.0)?;

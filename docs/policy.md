@@ -121,7 +121,8 @@ commit names do not count; a file of the commit always does.  Some differ that a
 those with other line ends, and new ones that only `.git/info/exclude` or a
 `.gitignore` outside the commit names (`.pytest_cache`).  It reads every file: some
 seconds for each push when there are tens of thousands.  It needs git 2.41 or
-later, and the workspace must be the repository.
+later, and the workspace must be the repository: a linked worktree (`git worktree
+add`) has its `.git` elsewhere, so git does not work in the copy; use a clone.
 
 `keep` sends what the agent sent, in order, and stops at the first that the
 server refuses, as it does when the branch has changed since.  Of two pushes that
