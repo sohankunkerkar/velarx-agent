@@ -1,23 +1,21 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Design
+# How it works
 
-```text
- your machine
-+------------------------------------------------------------------+
-|  velarx-agent run policy.toml -- COMMAND                         |
-|        | starts                                                  |
-|        v                                                         |
-|  +-- sandbox (velarx, rootless) --+      +-- broker ----------+  |
-|  | the agent                      |      | reads the secrets  |  |
-|  | /workspace (a copy)            |      | checks the policy  |  |      a service of
-|  | no network, no secret          |      | records each call  |--+----> the policy
-|  | relay: 127.0.0.1:8080 ---------+----->| holds a git push   |  |
-|  +--------------------------------+ unix +--------------------+  |
-|        | what changed             socket        | the calls       |
-|        v                                        v                |
-|  the signed receipt          the files and pushes that wait      |
-+------------------------------------------------------------------+
-```
+![The agent works on a copy of your project in a sandbox without network; its only way out is the broker; files and pushes wait until you keep them](how-it-works.svg)
+
+One run, from the start to your decision:
+
+1. `velarx-agent run policy.toml -- COMMAND` reads the policy, copies the
+   workspace and starts the sandbox.
+2. The agent works in the copy.  When it calls a service, the call goes to the
+   relay, and through a unix socket to the broker.
+3. The broker compares the call with the policy.  It refuses it, or adds the
+   secret and sends it.  Both are recorded.
+4. A `git push` to a branch that is not the agent's is kept, not sent.
+5. The run ends with a receipt.  The changed files and the pushes wait.
+6. You look at them with `velarx-agent held`, then `keep` or `discard` them.
+
+## The parts
 
 * **`velarx-agent run`** reads the policy, refuses a workspace that is not
   safe, starts the sandbox with `velarx run`, and writes the receipt.
@@ -29,6 +27,22 @@
   way out is a unix socket.  Nothing is trusted to it.
 * **velarx** makes the container.  velarx-agent only runs its command and uses
   a few helpers of its packages `velarx-base` and `velarx-sys`.
+
+## A push
+
+![A push that the policy does not allow is refused, one that changes only the agent's own branches and has no push options is sent at once, any other waits for you](push.svg)
+
+An agent can push one commit and go on working, so what you try in the copy may
+not be what is sent.  `held` and `keep` compare the two while the files wait too,
+and name the files that differ.  [policy.md](policy.md) has the details.
+
+## A file
+
+![The copy is saved to the disk and waits; keep refuses it, or writes the new files aside and renames them into place](keep.svg)
+
+`keep` writes nothing when you changed one of the same files since the run
+began, or when the machine was restarted before the copy was saved.  A `keep`
+that is stopped half way goes on when you give it again.
 
 ## The receipt
 
