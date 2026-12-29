@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Every check of a pull request.  total-success gathers them: it is the one to
+# require.  The nightly run is with velarx's main instead of the commit in
+# Cargo.toml, and with the advisories: neither is the fault of a pull request.
+name: ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGOFLAGS: ${{ github.event_name != 'schedule' && '--locked' || '' }}
+
+jobs:
+  # the lints, the unit tests and the release build, on both architectures
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+      - run: rustup toolchain install && rustup target add "$(uname -m)-unknown-linux-musl"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: ${{ github.event_name == 'schedule' }}
+        run: make velarx-main
+      - run: make fmt-check clippy rustdoc-check test build
+
+  # the oldest Rust that Cargo.toml promises
+  rust-version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+      - run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install --profile minimal "$version"
+          cargo "+$version" check --workspace --locked
+
+  # the end to end tests in a Fedora VM, as velarx's own: its rootless
+  # containers need recent versions of crun and pasta, and the tests a user
+  # manager
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: ${{ github.event_name == 'schedule' }}
+        run: make velarx-main
+      - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
+      - run: limactl start --plain --name=default --cpus=4 --memory=12 template:fedora-45
+      - run: limactl cp -r . default:/var/tmp/velarx-agent
+      - run: lima bash -l /var/tmp/velarx-agent/tests/ci-e2e.sh setup
+      # velarx as main last built it; only main saves it
+      - id: velarx
+        if: ${{ github.event_name != 'schedule' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/velarx.tar
+          key: velarx-${{ hashFiles('Cargo.toml', 'tests/ci-e2e.sh', '.github/workflows/ci.yml') }}
+      - name: The cached velarx into the guest
+        if: ${{ steps.velarx.outputs.cache-hit == 'true' }}
+        run: lima tar -C /var/tmp -xf - < ~/velarx.tar
+      - name: Build velarx
+        if: ${{ steps.velarx.outputs.cache-hit != 'true' }}
+        run: lima bash -l /var/tmp/velarx-agent/tests/ci-e2e.sh velarx
+      - run: lima bash -l /var/tmp/velarx-agent/tests/ci-e2e.sh test
+      - name: velarx out of the guest
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.velarx.outputs.cache-hit != 'true' }}
+        run: lima tar -C /var/tmp -cf - velarx-bin > ~/velarx.tar
+      - if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.velarx.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/velarx.tar
+          key: ${{ steps.velarx.outputs.cache-primary-key }}
+
+  # new inputs for what reads the bytes of an agent; longer at night
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-fuzz@0.13.2
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: make fuzz
+        env:
+          FUZZ_TIME: ${{ github.event_name == 'schedule' && '300' || '20' }}
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.22.2
+      - run: rustup toolchain install
+      - run: cargo deny --workspace check bans licenses sources
+      - if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: cargo deny --workspace check advisories
+
+  # every commit of a pull request is signed off, every source file has its
+  # license line
+  sources:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: make check-spdx check-docs
+      - if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: tests/check-dco.sh "$BASE_SHA" "$HEAD_SHA"
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.30.1
+          advanced-security: false
+          annotations: true
+      - uses: kjanat/actionlint@220b76cfa568e00ed8b3c476898f849a722b88e2 # v1.17.1
+
+  total-success:
+    name: total-success
+    if: ${{ always() }}
+    needs: [check, rust-version, e2e, fuzz, deny, sources, workflows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

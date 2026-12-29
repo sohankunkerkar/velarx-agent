@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# An agent that works on one repository of GitHub, over a model's API.  It may
+# push to the branches agent/*; every other push waits for you.
+image = "registry.example.com/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+workspace = "/home/me/project"
+memory = "2g"
+
+[[service]]
+name = "github"
+upstream = "https://github.com"
+secret_file = "/home/me/.secrets/github"
+# (base64 of `x-access-token:TOKEN`)
+secret_prefix = "Basic "
+allow = [
+    "GET /me/project.git/info/refs?",
+    "POST /me/project.git/git-upload-pack",
+    "POST /me/project.git/git-receive-pack",
+]
+push = ["agent/**"]
+
+[[service]]
+name = "model"
+upstream = "https://api.example.com"
+secret_file = "/home/me/.secrets/model"
+allow = ["POST /v1/messages"]
