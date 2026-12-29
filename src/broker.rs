@@ -187,11 +187,8 @@ impl Log {
 
     /// What became of a call. (Not counted: it is one short line for each call.)
     fn end(&mut self, call: u64, what: serde_json::Value) {
-        let _ = writeln!(
-            self.file,
-            "{}",
-            serde_json::json!({"end": call, "is": what})
-        );
+        let line = serde_json::json!({"end": call, "is": what});
+        self.full |= writeln!(self.file, "{line}").is_err();
     }
 }
 
@@ -1170,6 +1167,9 @@ mod tests {
         (log.size, log.full) = (0, false);
         assert_eq!(log.begin(serde_json::json!({"path": "/d"})), None);
         assert!(log.full, "a record that cannot be written takes no more");
+        log.full = false;
+        log.end(1, 200.into());
+        assert!(log.full, "also when that shows at the end of a call");
     }
 
     #[test]
