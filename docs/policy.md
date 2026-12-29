@@ -86,6 +86,10 @@ hand.  Sockets and devices are left out, and so are times, extended attributes,
 setuid bits, and modes that would let others write.  A `keep` that is stopped half
 way goes on when you give it again.  `keep ID` brings the files first and then sends the pushes.
 
+When a run ends, its copy is written out to the disk.  If the machine is restarted
+before that, also in the middle of a run, files in the copy may be empty: `held` says
+so and `keep` refuses it.
+
 The copy is in `ID.files` beside the receipts.  It takes no more room where the
 file system can share it (btrfs, XFS) and is on the same one; elsewhere it is a
 full copy, and a large workspace takes a while.  One of more than 4 GiB needs

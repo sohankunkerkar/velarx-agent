@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 struct About {
     workspace: PathBuf,
     before: Tree,
+    /// The boot in which the copy was made, until all of it is on the disk: see `save`.
+    // (one that does not say it is not trusted)
+    #[serde(deserialize_with = "Option::deserialize")]
+    boot: Option<String>,
 }
 
 impl About {
@@ -34,6 +38,22 @@ impl About {
         let text = std::fs::read(&file).map_err(|e| bad(&e))?;
         serde_json::from_slice(&text).map_err(|e| bad(&e))
     }
+
+    /// Whether nobody knows that all of the copy got to the disk: files in it may be
+    /// empty, and look as if the agent did that.
+    fn lost(&self) -> Res<bool> {
+        Ok(match &self.boot {
+            Some(then) => *then != boot()?,
+            None => false,
+        })
+    }
+}
+
+/// Which boot of the machine this is.
+fn boot() -> Res<String> {
+    let file = "/proc/sys/kernel/random/boot_id";
+    let id = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    Ok(id.trim().into())
 }
 
 /// A `keep` that began: what it needs to go on when it is stopped.
@@ -153,14 +173,38 @@ pub fn begin(home: &Path, workspace: &Path, before: &Tree) -> Res<()> {
     let about = About {
         workspace: workspace.into(),
         before: before.clone(),
+        boot: Some(boot()?),
     };
-    let text = serde_json::to_vec(&about).map_err(|e| e.to_string())?;
+    tell(home, &about)
+}
+
+fn tell(home: &Path, about: &About) -> Res<()> {
+    let text = serde_json::to_vec(about).map_err(|e| e.to_string())?;
     let file = about_of(home);
     write_whole(&file, &text).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Get all of the copy to the disk, and only then say that it is there.
+fn save(home: &Path) -> Res<()> {
+    let mut about = About::of(home)?;
+    if about.boot.is_none() {
+        return Ok(());
+    }
+    if about.lost()? {
+        return Err(format!(
+            "the machine was restarted before all of this copy was known to be on the disk, or a write failed: files in it may be empty or old, so nothing was written (they are in {})",
+            tree_of(home).display()
+        ));
+    }
+    let synced = open_root(home).and_then(|dir| Ok(rustix::fs::syncfs(dir)?));
+    // (the kernel tells of a failed write only once)
+    about.boot = synced.is_err().then(|| "a write failed".into());
+    tell(home, &about)?;
+    synced.map_err(|e| format!("{}: {e}", home.display()))
+}
+
 /// Write a file that is there with all of `data`, or not at all.
-fn write_whole(file: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_whole(file: &Path, data: &[u8]) -> std::io::Result<()> {
     let part = file.with_extension("part");
     match std::fs::remove_file(&part) {
         Err(e) if e.kind() != NotFound => return Err(e),
@@ -204,17 +248,20 @@ fn forget(home: &Path) -> Res<()> {
 /// it is changed.
 pub fn settle(home: &Path) -> Res<()> {
     // (the run looked at it already, and the user may want it now)
-    if waits(home) && home.with_extension("json").exists() {
+    let seen = waits(home) && home.with_extension("json").exists();
+    if seen && About::of(home)?.boot.is_none() {
         return Ok(());
     }
     // (else the user is at work with it, or it is gone)
     let Ok(Some(_lock)) = lock(home) else {
         return Ok(());
     };
-    match waits(home) && !Kept::of(home, None)?.changed.is_empty() {
-        true => Ok(()),
-        false => forget(home),
+    if waits(home) && (seen || !Kept::of(home, None)?.changed.is_empty()) {
+        // (if this fails, `keep` says why)
+        let _ = save(home);
+        return Ok(());
     }
+    forget(home)
 }
 
 /// After a run, by itself: what waits, if anything does. `after` is the last look.
@@ -223,7 +270,11 @@ pub fn ended(home: &Path, after: &tree::Look) -> Res<Option<String>> {
     if kept.changed.is_empty() {
         return forget(home).map(|()| None);
     }
-    Ok(Some(kept.told()))
+    let mut told = kept.told();
+    if let Err(e) = save(home) {
+        told += &format!("; NOT SAFE on the disk yet: {e}");
+    }
+    Ok(Some(told))
 }
 
 /// The names of what the agent changed.
@@ -467,6 +518,7 @@ impl Kept {
     }
 
     fn keep(&self) -> Res<()> {
+        save(&self.home)?;
         let real = &self.about.workspace;
         let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", real.display());
         if real.canonicalize().map_err(|e| bad(&e))? != *real {
@@ -497,6 +549,8 @@ impl Kept {
                 (stage.take(i, &copy, name, what))
                     .map_err(|e| format!("nothing was written: {name}: {e}"))?;
             }
+            // (else a power loss could leave empty files in their places)
+            rustix::fs::syncfs(&root).map_err(|e| format!("nothing was written: {e}"))?;
             Ok(stage)
         });
         let stage = match filled {
@@ -512,6 +566,7 @@ impl Kept {
             let _ = set_mode(&root, name, OPEN);
         }
         let done = self.write(&root, &stage, &todo);
+        drop(stage);
         for (name, was) in &work.opened {
             // (one that gets a new mode has it, unless this failed)
             if done.is_err() || !todo.iter().any(|(n, _)| n == name) {
@@ -722,9 +777,13 @@ pub fn list(only: Option<&str>) -> Res<String> {
             Ok(None) => continue,
             Err(e) => format!("{id}/files  {e}\n"),
             Ok(Some((_lock, kept))) => format!(
-                "{id}/files  {}\n    {}\n{}    diff -r {:?} {:?}\n",
+                "{id}/files  {}\n    {}\n{}{}    diff -r {:?} {:?}\n",
                 kept.told(),
                 receipt::ended(&id)?,
+                match kept.about.lost()? {
+                    true => "    NOT SAFE: files in this copy may be empty or old after a restart or a failed write; keep refuses it\n",
+                    false => "",
+                },
                 kept.sorted().told(&id, only.is_some()),
                 kept.about.workspace,
                 tree_of(&home)
@@ -766,6 +825,8 @@ fn open(id: &str) -> Res<Option<(File, Kept)>> {
     let Some((lock, home)) = locked(id)? else {
         return Ok(None);
     };
+    // (its run and the broker may both have been killed; if this fails, `keep` says why)
+    let _ = save(&home);
     Ok(Some((lock, Kept::of(&home, None)?)))
 }
 
@@ -1034,6 +1095,55 @@ mod tests {
         }
         settle(&c.home).unwrap();
         assert!(waits(&c.home));
+    }
+
+    /// As if the machine was started again since.
+    fn restart(home: &Path) {
+        let mut about = About::of(home).unwrap();
+        about.boot = about.boot.map(|_| "another".into());
+        tell(home, &about).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_was_not_on_the_disk_at_a_restart_is_not_kept() {
+        let c = case();
+        std::fs::write(c.copy.join("old"), "").unwrap();
+        restart(&c.home);
+        settle(&c.home).unwrap();
+        assert!(c.keep().unwrap_err().contains("may be empty"));
+        assert_eq!(std::fs::read(c.work.join("old")).unwrap(), b"old");
+        assert!(waits(&c.home));
+    }
+
+    #[test]
+    fn a_copy_that_does_not_say_that_it_is_on_the_disk_is_not_kept() {
+        let c = case();
+        std::fs::write(c.copy.join("old"), "").unwrap();
+        let about = About::of(&c.home).unwrap();
+        let old = serde_json::json!({"workspace": about.workspace, "before": about.before});
+        std::fs::write(about_of(&c.home), old.to_string()).unwrap();
+        assert!(c.keep().unwrap_err().contains("boot"));
+        assert_eq!(std::fs::read(c.work.join("old")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_copy_that_was_saved_is_kept_after_a_restart() {
+        for (by_the_run, receipt) in [(true, true), (false, false), (false, true)] {
+            let c = case();
+            if receipt {
+                std::fs::write(c.home.with_extension("json"), "").unwrap();
+            }
+            std::fs::write(c.copy.join("old"), "new").unwrap();
+            match by_the_run {
+                true => assert!(ended(&c.home, &tree::look(&c.copy, true, None))
+                    .unwrap()
+                    .is_some()),
+                false => settle(&c.home).unwrap(),
+            }
+            restart(&c.home);
+            c.keep().unwrap();
+            assert_eq!(std::fs::read(c.work.join("old")).unwrap(), b"new");
+        }
     }
 
     #[test]
