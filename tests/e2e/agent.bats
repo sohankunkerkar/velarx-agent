@@ -248,6 +248,20 @@ at () { git -C "$WORKDIR/$1.git" rev-parse -q --verify "refs/$2"; }
 # waiting COMMAND [ID]: velarx-agent held, keep or discard
 waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 
+@test "of two pushes with other options the user names one" {
+    repository seven
+    local old id; old=$(at seven heads/main)
+    agent "$P" sh -c 'export HOME=/tmp; git push -o x origin HEAD:main; git push origin HEAD:main'
+    id=$(receipt 'r["id"]')
+    waiting keep "$id"
+    check "keep fails" 125 "$status"
+    check_match "and says what to do" "nothing was sent, name one" "$output"
+    check "nothing is sent" "$old" "$(at seven heads/main)"
+    waiting held
+    waiting keep "$(grep -v 'with the options' <<< "$output" | sed -n "s#^\($id/[0-9]*\)  .*#\1#p")"
+    check "one that is named is" "0 $NEW" "$status $(at seven heads/main)"
+}
+
 @test "a push to a branch of the agent goes through, another waits for the user" {
     repository one
     local old id; old=$(at one heads/main)
@@ -269,6 +283,7 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 
     waiting held
     check "all of it is listed" 3 "$(grep -c "^$id/" <<< "$output")"
+    check_match "with what else a push asks for" 'agent/c" to [0-9a-f]*, with the options ."x".' "$output"
     check_match "with how the agent ended, also when no files wait" "^$id  the agent ended with exit code 0$" "$output"
     waiting keep "$id"
     check "keep sends it" 0 "$status"

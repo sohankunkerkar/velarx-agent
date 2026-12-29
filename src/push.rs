@@ -59,6 +59,10 @@ impl Change {
 pub struct List {
     pub changes: Vec<Change>,
     capabilities: Vec<String>,
+    /// What else the push asks of the server.
+    options: Vec<String>,
+    /// All refs are read, and options follow.
+    listed: bool,
     /// All that came so far, also what is after the list.
     read: Vec<u8>,
     at: usize,
@@ -107,11 +111,19 @@ impl List {
                 return Err("the push has too many refs");
             }
             self.at += size;
-            if size == 4 {
+            if size == 4 && (self.listed || !self.can("push-options")) {
                 return Ok(true);
+            }
+            if size == 4 {
+                self.listed = true;
+                continue;
             }
             let text = std::str::from_utf8(content).map_err(|_| UNREADABLE)?;
             let text = text.strip_suffix('\n').unwrap_or(text);
+            if self.listed {
+                self.options.push(text.into());
+                continue;
+            }
             if let Some(id) = text.strip_prefix("shallow ") {
                 if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(UNREADABLE);
@@ -253,6 +265,7 @@ struct Waiting {
     uri: String,
     headers: Vec<(String, String)>,
     changes: Vec<Change>,
+    options: Vec<String>,
     side_band: bool,
     sha256: String,
 }
@@ -333,6 +346,7 @@ impl Shelf {
                 .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.into())))
                 .collect(),
             changes: list.changes.clone(),
+            options: list.options.clone(),
             side_band: list.can("side-band-64k"),
             sha256,
         };
@@ -421,7 +435,11 @@ fn told(push: &Waiting) -> String {
             false => format!("{:?} to {}", c.name, c.new),
         })
         .collect();
-    format!("{:?}: {}", push.uri, refs.join(", "))
+    let options = match push.options.is_empty() {
+        true => String::new(),
+        false => format!(", with the options {:?}", push.options),
+    };
+    format!("{:?}: {}{options}", push.uri, refs.join(", "))
 }
 
 /// Where the pack of a saved push begins.
@@ -580,6 +598,7 @@ fn fuzz_waiting(changes: Vec<Change>, side_band: bool) -> Waiting {
         uri: String::new(),
         headers: Vec::new(),
         changes,
+        options: Vec::new(),
         side_band,
         sha256: String::new(),
     }
@@ -605,6 +624,7 @@ pub fn fuzz_push(data: &[u8]) {
         return;
     }
     assert_eq!((list.at, &list.changes), (one.at, &one.changes));
+    assert_eq!(list.options, one.options);
     let agents = |c: &Change| c.name == "refs/heads/fix" || c.name.starts_with("refs/heads/agent/");
     assert!(!list.passes(&fuzz_service()) || list.changes.iter().all(agents));
     if let Some(answer) = list.answer().filter(|_| !list.changes.is_empty()) {
@@ -683,16 +703,38 @@ async fn send(push: &Waiting, body: Vec<u8>) -> Res<()> {
     accepted(&answer, push)
 }
 
-/// Whether `later` does all that `push` would: its refs too, from the same start.
+/// Whether `later` does all that `push` would: its refs too, from the same start,
+/// and its options.
 /// (git does not count a push that waits, so the next one has it in it.)
 fn replaces(later: &Waiting, push: &Waiting) -> bool {
+    covers(later, push) && (push.options.iter()).all(|o| later.options.contains(o))
+}
+
+/// The same without the options.
+fn covers(later: &Waiting, push: &Waiting) -> bool {
     let has = |c: &Change| (later.changes.iter()).any(|l| l.name == c.name && l.old == c.old);
     later.uri == push.uri && push.changes.iter().all(has)
+}
+
+/// The first two of which the server would take only one, and that ask for different
+/// things.
+fn either(pushes: &[(PathBuf, Waiting)]) -> Option<[&PathBuf; 2]> {
+    pushes.iter().enumerate().find_map(|(i, (path, push))| {
+        let later = &pushes[i + 1..];
+        let (other, _) = later.iter().find(|(_, l)| covers(l, push))?;
+        (!later.iter().any(|(_, l)| replaces(l, push))).then_some([path, other])
+    })
 }
 
 /// Send the pushes that `name` names, in order, up to the first that fails.
 pub fn keep(name: &str) -> Res<()> {
     let mut pushes = named(name)?;
+    if let Some(two) = either(&pushes) {
+        let [one, other] = two.map(|p| p.file_stem().unwrap_or_default().display().to_string());
+        return Err(format!(
+            "{one} and {other} change the same with other options: nothing was sent, name one ({name}/{other})"
+        ));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -750,7 +792,11 @@ mod tests {
             let words = if i == 0 { words } else { "" };
             out += &packet(&format!("{A} {B} {name}{words}"));
         }
-        out + "0000PACK"
+        let options = match words.contains("push-options") {
+            true => packet("merge\n") + "0000",
+            false => String::new(),
+        };
+        out + "0000" + &options + "PACK"
     }
 
     fn list(data: &str) -> Result<List, &'static str> {
@@ -857,6 +903,7 @@ mod tests {
                 uri: String::new(),
                 headers: vec![],
                 changes: list.changes.clone(),
+                options: vec![],
                 side_band,
                 sha256: String::new(),
             };
@@ -876,6 +923,7 @@ mod tests {
             changes: list(&push(&["refs/heads/a", "refs/heads/b"], ""))
                 .unwrap()
                 .changes,
+            options: vec![],
             side_band: false,
             sha256: String::new(),
         };
@@ -915,6 +963,10 @@ mod tests {
         std::fs::write(&file, data.clone() + "0000 more of the pack").unwrap();
         let at = pack_at(&file).unwrap() as usize;
         assert_eq!(&data[at..], "PACK");
+        let options = push(&["refs/heads/a"], "\0 push-options");
+        std::fs::write(&file, &options).unwrap();
+        assert_eq!(&options[pack_at(&file).unwrap() as usize..], "PACK");
+        assert_eq!(list(&options).unwrap().options, ["merge"]);
         std::fs::write(&file, &data[..at - 4]).unwrap();
         assert!(pack_at(&file).is_err());
     }
@@ -926,6 +978,7 @@ mod tests {
             uri: String::new(),
             headers: vec![],
             changes: list(&push(refs, "")).unwrap().changes,
+            options: vec![],
             side_band: false,
             sha256: String::new(),
         };
@@ -936,6 +989,27 @@ mod tests {
         let mut next = waiting(&[a]);
         next.changes[0].old = B.into();
         assert!(!replaces(&next, &waiting(&[a])));
+        let mut merges = waiting(&[a]);
+        merges.options = vec!["merge".into()];
+        assert!(!replaces(&waiting(&[a]), &merges), "nobody would merge");
+        assert!(replaces(&merges, &waiting(&[a])));
+        let all = |l: &[&Waiting]| -> Vec<(PathBuf, Waiting)> {
+            let copy = |w: &Waiting| serde_json::from_slice(&serde_json::to_vec(w).unwrap());
+            (l.iter().enumerate())
+                .map(|(i, w)| (format!("{i}.json").into(), copy(w).unwrap()))
+                .collect()
+        };
+        let plain = waiting(&[a]);
+        let two = all(&[&merges, &plain]);
+        assert_eq!(either(&two), Some([&two[0].0, &two[1].0]));
+        for good in [
+            all(&[&plain, &merges]),
+            all(&[&merges, &plain, &merges]),
+            all(&[&merges]),
+        ] {
+            assert_eq!(either(&good), None);
+        }
+        assert!(told(&merges).ends_with("with the options [\"merge\"]"));
     }
 
     #[test]

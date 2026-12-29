@@ -129,7 +129,8 @@ add`) has its `.git` elsewhere, so git does not work in the copy; use a clone.
 `keep` sends what the agent sent, in order, and stops at the first that the
 server refuses, as it does when the branch has changed since.  Of two pushes that
 change a ref from the same commit only the later is sent, when it changes all
-the refs of the other.  `discard` undoes
+the refs of the other.  When the other has options (`git push -o`) that the later
+has not, `keep` sends nothing until you name one of them.  `discard` undoes
 nothing: a push that went through at once, and what it started on the server,
 stays; the end of the run names what was sent, and what may have been.  What waits is in `ID.held` beside the
 receipts, without the secret, up to 256 MiB for a run.
