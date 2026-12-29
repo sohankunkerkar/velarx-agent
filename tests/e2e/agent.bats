@@ -112,6 +112,16 @@ teardown_file () {
     check "the calls were made" 5 "$(grep -c "GET /leak/.* good" "$WORKDIR/service.log")"
 }
 
+@test "a service does not tell the secret of another" {
+    local p; p=$(policy "$(workspace)")
+    printf '[[service]]\nname = "open"\nupstream = "http://127.0.0.1:%s"\nallow = ["GET /told/*"]\n' "$PORT" >> "$p"
+    agent "$p" sh -c 'u=$VELARX_AGENT_URL/open/told; curl -s $u/other; curl -s -i $u/secret; echo end'
+    check_match "another answer comes" "^done$" "$output"
+    check_match "the agent goes on" "end" "$output"
+    check "the secret is nowhere" 0 "$(grep -c "$TOKEN" <<< "$output")"
+    check "the call was made" 1 "$(grep -c "GET /told/secret BAD" "$WORKDIR/service.log")"
+}
+
 @test "an answer does not show how much of a guess of the secret is right" {
     local text=some_text_before_it,_longer_than_the_secret_is right=${TOKEN:0:9} wrong w at said
     wrong=${right%?}$([ "${right: -1}" = 0 ] && echo 1 || echo 0)

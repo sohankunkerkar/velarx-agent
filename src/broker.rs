@@ -199,7 +199,8 @@ impl Log {
 /// addresses of other services as the sandbox reaches them.
 struct Guard {
     body: Incoming,
-    secret: Option<Vec<u8>>,
+    /// Of all services: what one was told, another can say.
+    secrets: Vec<Vec<u8>>,
     links: Vec<(Vec<u8>, Vec<u8>)>,
     /// The end of what came so far: see `kept_back`.
     held: Vec<u8>,
@@ -219,8 +220,9 @@ fn beginning(data: &[u8], address: &[u8]) -> usize {
 /// How much of the end of `data` waits for what comes next.  For the secret it is
 /// always the same: an agent can have a service say what it guesses, and would
 /// see in the sizes of the pieces how much of the guess is right.
-fn kept_back(data: &[u8], secret: Option<&[u8]>, links: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    let secret = secret.map_or(0, |s| s.len().saturating_sub(1).min(data.len()));
+fn kept_back(data: &[u8], secrets: &[Vec<u8>], links: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let secret = secrets.iter().map(|s| s.len().saturating_sub(1)).max();
+    let secret = secret.unwrap_or(0).min(data.len());
     let links = links.iter().map(|(from, _)| beginning(data, from));
     links.max().unwrap_or(0).max(secret)
 }
@@ -232,6 +234,8 @@ fn replaced(data: &[u8], links: &[(Vec<u8>, Vec<u8>)], keep: usize) -> (Vec<u8>,
     let (mut out, mut at) = (Vec::with_capacity(data.len()), 0);
     while at < data.len() - keep {
         match links.iter().find(|(from, _)| data[at..].starts_with(from)) {
+            // (its end can be the beginning of the secret)
+            Some((from, _)) if at + from.len() > data.len() - keep => break,
             Some((from, to)) => {
                 out.extend_from_slice(to);
                 at += from.len();
@@ -250,14 +254,14 @@ fn replaced(data: &[u8], links: &[(Vec<u8>, Vec<u8>)], keep: usize) -> (Vec<u8>,
 fn passed(
     mut held: Vec<u8>,
     data: &[u8],
-    secret: Option<&[u8]>,
+    secrets: &[Vec<u8>],
     links: &[(Vec<u8>, Vec<u8>)],
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     held.extend_from_slice(data);
-    if secret.is_some_and(|s| holds(&held, s)) {
+    if secrets.iter().any(|s| holds(&held, s)) {
         return None;
     }
-    let keep = kept_back(&held, secret, links);
+    let keep = kept_back(&held, secrets, links);
     Some(replaced(&held, links, keep))
 }
 
@@ -273,11 +277,15 @@ pub fn fuzz_secret(data: &[u8]) {
     ];
     let whole = crate::fuzzing::pieces(data).collect::<Vec<_>>().concat();
     // (without a secret less is held back)
-    for secret in [None, Some(b"tok-tik-tok".as_slice())] {
-        let is_in = |data: &[u8]| secret.is_some_and(|s| holds(data, s));
+    for secrets in [
+        vec![],
+        vec![b"tok-tik-tok".to_vec()],
+        vec![b"tok-tik-tok".to_vec(), b"/i/tok".to_vec()],
+    ] {
+        let is_in = |data: &[u8]| secrets.iter().any(|s| holds(data, s));
         let (mut out, mut held) = (Vec::new(), Some(Vec::new()));
         for piece in crate::fuzzing::pieces(data) {
-            held = passed(held.unwrap(), piece, secret, &links).map(|(part, rest)| {
+            held = passed(held.unwrap(), piece, &secrets, &links).map(|(part, rest)| {
                 out.extend(part);
                 rest
             });
@@ -347,7 +355,7 @@ impl hyper::body::Body for Guard {
                 continue;
             };
             let held = std::mem::take(&mut self.held);
-            let Some((out, held)) = passed(held, &data, self.secret.as_deref(), &self.links) else {
+            let Some((out, held)) = passed(held, &data, &self.secrets, &self.links) else {
                 self.over = true;
                 self.sandbox
                     .log()
@@ -508,7 +516,10 @@ impl Sandbox {
             headers.insert(name.clone(), value.clone());
         }
         // (a compressed answer cannot be searched)
-        if open.secret.is_some() || open.service.python_index {
+        let secrets: Vec<_> = (self.open.iter())
+            .filter_map(|o| o.secret.as_ref().map(|(_, _, s)| s.clone()))
+            .collect();
+        if !secrets.is_empty() || open.service.python_index {
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
         }
         let mut out = match Request::builder().method(head.method).uri(uri).body(body) {
@@ -536,7 +547,6 @@ impl Sandbox {
         ] {
             head.headers.remove(name);
         }
-        let secret = open.secret.as_ref().map(|(_, _, s)| s.clone());
         let links: Vec<_> = if open.service.python_index && is_document(&head.headers) {
             let link = |o: &Open| {
                 let from = format!("{}/", o.service.upstream);
@@ -546,10 +556,10 @@ impl Sandbox {
         } else {
             Vec::new()
         };
-        if secret.is_none() && links.is_empty() {
+        if secrets.is_empty() && links.is_empty() {
             return Response::from_parts(head, body.map_err(Failure::from).boxed());
         }
-        if secret.as_ref().is_some_and(|s| told(&head.headers, s)) {
+        if secrets.iter().any(|s| told(&head.headers, s)) {
             return text(StatusCode::BAD_GATEWAY, "the answer had the secret in it");
         }
         if head.headers.contains_key("content-encoding") {
@@ -564,7 +574,7 @@ impl Sandbox {
         }
         let guard = Guard {
             body,
-            secret,
+            secrets,
             links,
             held: Vec::new(),
             sandbox: self.clone(),
@@ -1028,7 +1038,7 @@ mod tests {
     #[test]
     fn what_is_held_back_does_not_tell_of_the_secret() {
         let whole = b"tok-12345";
-        let secret = Some(whole.as_slice());
+        let secret = &[b"tok".to_vec(), whole.to_vec()];
         for size in 0..40 {
             let any = kept_back(&vec![b'x'; size], secret, &[]);
             assert_eq!(any, size.min(8));
@@ -1040,8 +1050,8 @@ mod tests {
         }
         let links = [(b"https://a.very.long.host/".to_vec(), vec![])];
         assert_eq!(kept_back(b"see https://a.very.long", secret, &links), 19);
-        assert_eq!(kept_back(b"see https://a", None, &links), 9);
-        assert_eq!(kept_back(b"see", None, &[]), 0);
+        assert_eq!(kept_back(b"see https://a", &[], &links), 9);
+        assert_eq!(kept_back(b"see", &[], &[]), 0);
     }
 
     #[test]
@@ -1061,7 +1071,9 @@ mod tests {
             "",
         );
         is("https://i/a https://f", 9, "https://i/i/a ", "https://f");
-        is("https://f/a", 3, "https://i/f/", "a");
+        is("https://f/a", 1, "https://i/f/", "a");
+        // (what is held back can begin in the address)
+        is("https://f/a", 3, "", "https://f/a");
     }
 
     #[test]

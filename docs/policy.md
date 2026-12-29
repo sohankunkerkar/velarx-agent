@@ -54,10 +54,11 @@ a `?` at the end lets a query through.  What no rule allows is refused.  A
 service gets a few request headers; `headers` names more.  `timeout` is how
 many seconds an answer may take to begin (300).
 
-The end of an answer of a service with a secret, as long as the secret is, comes
+When a service has a secret, the end of each answer, as long as the secret is, comes
 only with what follows it or when the answer ends: until then it could be the
 start of the secret.  A protocol that waits for a reply to one event of a stream
-that stays open does not work over such a service.
+that stays open does not work then.  No answer passes that has the secret of any
+service in it, or that is compressed although the call asks for one that is not.
 
 In the sandbox a service is at `$VELARX_AGENT_URL/NAME/`.  `git` finds the
 services by their own addresses (`git clone https://github.com/me/project.git`
