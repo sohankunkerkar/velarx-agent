@@ -1500,6 +1500,7 @@ mod tests {
         settle(&c.home).unwrap();
         assert!(c.home.exists(), "it is in use");
         drop(first);
+        unlocked(&c.home);
         settle(&c.home).unwrap();
         assert!(lock(&c.home).unwrap().is_none(), "it is gone");
     }
