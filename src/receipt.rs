@@ -115,7 +115,10 @@ fn key(make: bool) -> Res<PKey<Private>> {
             .write(true)
             .mode(0o600)
             .open(&part)
-            .and_then(|mut f| f.write_all(&new))
+            .and_then(|mut f| {
+                f.write_all(&new)?;
+                f.sync_all()
+            })
             .map_err(|e| e.to_string())?;
         let _ = std::fs::hard_link(&part, &file);
         let _ = std::fs::remove_file(&part);
@@ -202,12 +205,7 @@ pub fn write(f: &Facts) -> Res<PathBuf> {
         "signature": hex::encode(sign(&key, body.as_bytes()).map_err(|e| e.to_string())?),
     });
     let file = receipts_dir()?.join(format!("{}.json", f.id));
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&file)
-        .and_then(|mut f| f.write_all(format!("{text}\n").as_bytes()))
+    crate::files::write_whole(&file, format!("{text}\n").as_bytes())
         .map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
 }
