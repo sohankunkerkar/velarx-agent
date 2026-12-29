@@ -395,6 +395,10 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     sed -i "s#^secret_file.*#secret_file = \"$w/token\"#" "$p"
     agent "$p" echo RAN
     check_match "the secret" "must not reach" "$output"
+    rm "$w/token"; ln "$WORKDIR/token" "$w/other"
+    agent "$(copied "$w")" echo RAN
+    check_match "the secret under another name" "/other: a hard link to a file that the agent must not reach" "$output"
+    rm "$w/other"
     p=$(policy "$w"); cp "$p" "$w/policy.toml"
     agent "$w/policy.toml" echo RAN
     check_match "the policy" "policy.toml in it" "$output"

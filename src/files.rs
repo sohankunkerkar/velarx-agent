@@ -106,14 +106,14 @@ fn about_of(home: &Path) -> PathBuf {
 }
 
 /// Copy the workspace. What a run may not start with is refused: see
-/// `tree::may_start`.
-pub fn copy(workspace: &Path, home: &Path) -> Res<()> {
+/// `tree::may_start`. So is one of the files `guarded`, by device and inode.
+pub fn copy(workspace: &Path, home: &Path, guarded: &BTreeSet<(u64, u64)>) -> Res<()> {
     crate::private_dir(home)?;
     let to = tree_of(home);
     let (mut dirs, mut bad) = (Vec::new(), None);
     tree::walk(workspace, false, &mut |name, found| {
         if bad.is_none() {
-            bad = copy_one(name, found, &to, &mut dirs)
+            bad = copy_one(name, found, &to, &mut dirs, guarded)
                 .err()
                 .map(|e| format!("the workspace cannot be used: {name}: {e}"));
         }
@@ -129,7 +129,13 @@ pub fn copy(workspace: &Path, home: &Path) -> Res<()> {
     Ok(())
 }
 
-fn copy_one(name: &str, found: Found, to: &Path, dirs: &mut Vec<(PathBuf, u32)>) -> Res<()> {
+fn copy_one(
+    name: &str,
+    found: Found,
+    to: &Path,
+    dirs: &mut Vec<(PathBuf, u32)>,
+    guarded: &BTreeSet<(u64, u64)>,
+) -> Res<()> {
     let (from, meta) = found?;
     let to = to.join(tree::path_of(name));
     let (kind, mode) = (meta.file_type(), meta.mode() & 0o7777);
@@ -146,6 +152,11 @@ fn copy_one(name: &str, found: Found, to: &Path, dirs: &mut Vec<(PathBuf, u32)>)
         let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
         let from = OpenOptions::new().read(true).custom_flags(flags).open(from);
         let new = |mut from: File| {
+            let is = from.metadata()?;
+            if guarded.contains(&(is.dev(), is.ino())) {
+                let why = "a hard link to a file that the agent must not reach";
+                return Err(std::io::Error::other(why));
+            }
             let mut to = new_file(&to)?;
             std::io::copy(&mut from, &mut to)?;
             to.set_permissions(Permissions::from_mode(mode))?;
@@ -897,7 +908,7 @@ mod tests {
         }
         std::fs::set_permissions(work.join("tool"), Permissions::from_mode(0o755)).unwrap();
         symlink("same", work.join("link")).unwrap();
-        copy(&work, &home).unwrap();
+        copy(&work, &home, &BTreeSet::new()).unwrap();
         let copy = tree_of(&home);
         begin(&home, &work, &tree::look(&copy, false, None).tree).unwrap();
         Case {
@@ -1299,7 +1310,7 @@ mod tests {
         std::fs::create_dir_all(work.join("dir")).unwrap();
         set(work.join("dir"), 0o555);
         let home = work.with_file_name("1.files");
-        copy(&work, &home).unwrap();
+        copy(&work, &home, &BTreeSet::new()).unwrap();
         let tree = tree_of(&home);
         begin(&home, &work, &tree::look(&tree, false, None).tree).unwrap();
         set(tree.join("dir"), 0o755);
@@ -1406,7 +1417,7 @@ mod tests {
             (0..random.below(5)).for_each(|_| random.change(&mut agent));
             (0..random.below(6)).for_each(|_| random.change(&mut user));
             make(&work, &before);
-            copy(&work, &home).unwrap();
+            copy(&work, &home, &BTreeSet::new()).unwrap();
             let look = |dir: &Path| tree::look(dir, false, None).tree;
             let old = look(&work);
             begin(&home, &work, &old).unwrap();
@@ -1467,12 +1478,26 @@ mod tests {
         let c = case();
         let to = c.home.with_file_name("2.files");
         std::fs::set_permissions(c.work.join("tool"), Permissions::from_mode(0o4755)).unwrap();
-        assert!(copy(&c.work, &to).unwrap_err().contains("/tool: a setuid"));
+        assert!(copy(&c.work, &to, &BTreeSet::new())
+            .unwrap_err()
+            .contains("/tool: a setuid"));
         settle(&to).unwrap();
         assert!(!to.exists());
         std::fs::remove_file(c.work.join("tool")).unwrap();
+        let secret = c.home.with_file_name("secret");
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::hard_link(&secret, c.work.join("tool")).unwrap();
+        copy(&c.work, &to, &BTreeSet::new()).unwrap();
+        remove(&to).unwrap();
+        let is = secret.metadata().unwrap();
+        let why = copy(&c.work, &to, &[(is.dev(), is.ino())].into()).unwrap_err();
+        assert!(why.contains("/tool: a hard link to a file"), "{why}");
+        remove(&to).unwrap();
+        std::fs::remove_file(c.work.join("tool")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(c.work.join("s")).unwrap();
-        assert!(copy(&c.work, &to).unwrap_err().contains("/s: a socket"));
+        assert!(copy(&c.work, &to, &BTreeSet::new())
+            .unwrap_err()
+            .contains("/s: a socket"));
     }
 
     #[test]

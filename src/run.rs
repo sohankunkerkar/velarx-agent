@@ -8,6 +8,7 @@ use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::io::ErrorKind::NotFound;
 use std::io::{BufRead, BufReader, Write};
@@ -292,6 +293,21 @@ fn apart(workspace: &Path, guards: &[PathBuf]) -> Res<Place> {
     Ok(place)
 }
 
+/// The files of `guards`, or in them, by their numbers: they have the same ones under
+/// another name.
+fn numbers(guards: &[PathBuf]) -> BTreeSet<(u64, u64)> {
+    let inside = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path())
+    };
+    (guards.iter())
+        .flat_map(|g| inside(g).chain([g.clone()]))
+        .filter_map(|file| file.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| (m.dev(), m.ino()))
+        .collect()
+}
+
 /// Refuse a workspace that others can enter: a setuid file the agent makes there
 /// would run as this user for them. (The agent can open the workspace itself,
 /// but nothing above it.)
@@ -398,6 +414,7 @@ pub fn run(options: &Options) -> Res<i32> {
         _ => Some(runsc(&p)?),
     };
     let mut place = None;
+    let mut guarded = BTreeSet::new();
     if let Some(workspace) = &p.workspace {
         let policy = std::path::absolute(&options.policy).map_err(|e| e.to_string())?;
         let mut guards = vec![policy, velarx_program.clone(), relay.clone(), run_dir()?];
@@ -424,6 +441,7 @@ pub fn run(options: &Options) -> Res<i32> {
             guards.push(std::path::absolute(dir).map_err(|e| e.to_string())?);
         }
         let real = apart(workspace, &guards)?;
+        guarded = numbers(&guards);
         if p.in_place {
             place = Some(real);
             closed(workspace)?;
@@ -511,7 +529,7 @@ pub fn run(options: &Options) -> Res<i32> {
     let before = match (&p.workspace, &home) {
         (Some(real), Some(home)) => {
             plain(real)?;
-            files::copy(real, home)?;
+            files::copy(real, home, &guarded)?;
             held.set(files::lock(home)?);
             let before = tree::look(&files::tree_of(home), false, None);
             tree::may_start(&before.tree)?;

@@ -23,7 +23,7 @@ as you once you use it.  Hooks and settings of git are named; others are not.
 A workspace is refused when it cannot be recorded in full, has a socket, a
 FIFO or a setuid file, or another file system is mounted in it; and when the
 receipts or velarx's own store is in it, or a secret file, a login of a registry,
-the policy, the key or gVisor.
+the policy, the key or gVisor, also as a hard link.
 
 With `in_place = true` the agent changes the workspace itself.  It is then
 refused also when another such run uses it, when a file in it is a hard link to
