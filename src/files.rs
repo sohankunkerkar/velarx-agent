@@ -907,6 +907,12 @@ mod tests {
 
     impl Case {
         fn keep(&self) -> Res<()> {
+            // (a program that another test starts has a copy of the lock of the last keep
+            // until its exec)
+            if let Ok(work) = File::open(&self.work) {
+                rustix::fs::flock(&work, FlockOperation::LockExclusive).unwrap();
+                rustix::fs::flock(&work, FlockOperation::Unlock).unwrap();
+            }
             Kept::of(&self.home, None)?.keep()
         }
         fn staged(&self) -> usize {
