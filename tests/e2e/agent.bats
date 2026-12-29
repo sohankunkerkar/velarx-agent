@@ -610,6 +610,9 @@ refused () {
     agent "$p" true
     check "it is an error of velarx" 125 "$status"
     check "with no receipt" 0 "$(grep -c "velarx-agent: receipt" <<< "$output")"
+    p=$(policy "$(workspace)"); sed -i 's/^memory = .*/memory = "much"/' "$p"
+    refused "a limit that is none" "memory is no size" "$p"
+    check "with no receipt either" 0 "$(grep -c "velarx-agent: receipt" <<< "$output")"
 }
 
 @test "a sandbox whose engine is killed has no receipt and leaves no trap" {

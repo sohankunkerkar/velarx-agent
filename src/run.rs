@@ -410,6 +410,9 @@ pub fn run(options: &Options) -> Res<i32> {
     if command.is_empty() {
         return Err("no command".into());
     }
+    if !policy::is_size(&p.memory) {
+        return Err(bad(&format!("memory is no size: {:?}", p.memory)));
+    }
     if p.services.iter().filter(|s| s.python_index).count() > 1 {
         return Err("two services are the Python index".into());
     }
