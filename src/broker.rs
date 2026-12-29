@@ -18,6 +18,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -72,8 +73,10 @@ pub struct Ask {
     pub shelf: PathBuf,
     /// No file of it keeps a setuid or setgid bit after the run.
     pub workspace: Option<PathBuf>,
-    /// Where that really is.
+    /// Where the workspace of the user really is.
     pub place: Option<Place>,
+    /// No other run may use it meanwhile: the agent changes it.
+    pub alone: bool,
     /// Where the copy of the workspace is, if the agent works in one.
     pub files: Option<PathBuf>,
     /// The directory of the run, removed last.
@@ -664,49 +667,59 @@ fn begin(ask: &Ask, client: Client<Https, Body>) -> Result<(UnixListener, Arc<Sa
     ))
 }
 
-/// The workspaces in use, by all runs, and whether the run is over and only
-/// being removed.
-static IN_USE: Mutex<Vec<(Place, bool)>> = Mutex::new(Vec::new());
+/// A workspace in use.
+struct Used {
+    place: Place,
+    alone: bool,
+    /// The run is over and only being removed.
+    over: AtomicBool,
+}
+
+/// The workspaces in use, by all runs.
+static IN_USE: Mutex<Vec<Arc<Used>>> = Mutex::new(Vec::new());
 /// One of them changed, or is free again.
 static CHANGED: Notify = Notify::const_new();
 /// How long a run waits to hear that the one before it, killed just now, is over.
 const NOTICE: Duration = Duration::from_secs(3);
 
-/// A workspace one run has for itself until all of it is removed and tidied:
-/// no other run in it, in a part of it or around it. A run that could change
-/// what is around another's workspace could put a link in its place.
-struct Claim(Place);
+/// A workspace that a run has until all of it is removed and tidied. One whose agent
+/// changes it has it `alone`: no other run in it, in a part of it or around it. It
+/// could put a link in the place of what another works in, or copies.
+struct Claim(Arc<Used>);
 
 impl Claim {
     /// Refused with whether the other run is over.
-    fn new(dir: &Place) -> Result<Self, (String, bool)> {
+    fn new(dir: &Place, alone: bool) -> Result<Self, (String, bool)> {
         let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, over)) = all.iter().find(|(o, _)| o.overlaps(dir)) {
+        let other = |o: &&Arc<Used>| (alone || o.alone) && o.place.overlaps(dir);
+        if let Some(other) = all.iter().find(other) {
             let why = "another run uses the workspace, or a part of it";
-            return Err((why.into(), *over));
+            return Err((why.into(), other.over.load(Ordering::Relaxed)));
         }
-        all.push((dir.clone(), false));
-        Ok(Self(dir.clone()))
+        let used = Arc::new(Used {
+            place: dir.clone(),
+            alone,
+            over: AtomicBool::new(false),
+        });
+        all.push(used.clone());
+        Ok(Self(used))
     }
 
     /// Say whether the run is over.
     fn over(&self, over: bool) {
-        let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        for claim in all.iter_mut().filter(|c| c.0 == self.0) {
-            claim.1 = over;
-        }
+        self.0.over.store(over, Ordering::Relaxed);
         CHANGED.notify_waiters();
     }
 
     /// Wait for a run that is being removed, and not for one that goes on.
-    async fn wait(dir: Option<&Place>) -> Result<Option<Self>, String> {
+    async fn wait(dir: Option<&Place>, alone: bool) -> Result<Option<Self>, String> {
         let Some(dir) = dir else { return Ok(None) };
         let notice = tokio::time::sleep(NOTICE);
         tokio::pin!(notice);
         loop {
             // (made before the look: no wake-up is missed)
             let changed = CHANGED.notified();
-            match Self::new(dir) {
+            match Self::new(dir, alone) {
                 Ok(claim) => return Ok(Some(claim)),
                 Err((_, true)) => changed.await,
                 Err((why, false)) => tokio::select! {
@@ -721,7 +734,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|(dir, _)| *dir != self.0);
+        all.retain(|used| !Arc::ptr_eq(used, &self.0));
         CHANGED.notify_waiters();
     }
 }
@@ -731,7 +744,7 @@ async fn control(conn: UnixStream, client: Client<Https, Body>) -> std::io::Resu
     let mut line = String::new();
     (&mut conn).take(1 << 20).read_line(&mut line).await?;
     let begun = match serde_json::from_str::<Ask>(&line) {
-        Ok(ask) => match Claim::wait(ask.place.as_ref()).await {
+        Ok(ask) => match Claim::wait(ask.place.as_ref(), ask.alone).await {
             // (a secret may be on a file system that hangs)
             Ok(claim) => tokio::task::spawn_blocking(move || {
                 begin(&ask, client).map(|(l, s)| (ask, claim, l, s))
@@ -1108,10 +1121,13 @@ mod tests {
 
     #[test]
     fn workspaces_do_not_overlap() {
-        let claim = |dir: &str| Claim::new(&Place::of(Path::new(dir)).unwrap());
+        let place = |dir: &str| Place::of(Path::new(dir)).unwrap();
+        let claim = |dir: &str| Claim::new(&place(dir), true);
+        let copy = |dir: &str| Claim::new(&place(dir), false);
         let one = claim("/w/a").unwrap();
         for taken in ["/w/a", "/w/a/b", "/w", "/"] {
             assert!(claim(taken).is_err(), "{taken}");
+            assert!(copy(taken).is_err(), "{taken}");
         }
         let two = claim("/w/ab").unwrap();
         drop(one);
@@ -1119,6 +1135,14 @@ mod tests {
         assert!(claim("/w").is_err());
         drop(two);
         claim("/w").unwrap();
+        // (two agents can work on copies of one)
+        let copies = [copy("/w"), copy("/w")].map(Result::unwrap);
+        assert!(claim("/w/a").is_err());
+        let [one, two] = copies;
+        drop(one);
+        assert!(claim("/w/a").is_err());
+        drop(two);
+        claim("/w/a").unwrap();
     }
 
     #[test]
@@ -1130,11 +1154,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let one = Claim::new(dir).unwrap();
-            assert!(Claim::wait(Some(dir)).await.is_err(), "it goes on");
+            let one = Claim::new(dir, true).unwrap();
+            assert!(Claim::wait(Some(dir), true).await.is_err(), "it goes on");
             one.over(true);
             let place = dir.clone();
-            let next = tokio::spawn(async move { Claim::wait(Some(&place)).await });
+            let next = tokio::spawn(async move { Claim::wait(Some(&place), false).await });
             tokio::time::sleep(NOTICE * 10).await;
             assert!(!next.is_finished(), "it is being removed");
             drop(one);

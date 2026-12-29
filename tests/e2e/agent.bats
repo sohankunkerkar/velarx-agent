@@ -382,6 +382,8 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     check_match "the same one is refused" "another run uses" "$output"
     agent "$q" echo RAN
     check_match "and a part of it" "another run uses" "$output"
+    agent "$(copied "$w/sub")" echo RAN
+    check_match "and a copy of that" "another run uses" "$output"
     echo > "$WORKDIR/end"
     wait "$first"
     agent "$q" sh -c 'echo OWNED > file'
@@ -563,8 +565,8 @@ refused () {
         else
             # (velarx says 125 too when it cannot start one)
             check_match "$code: nothing is said for sure" "may not have started: no receipt" "$output"
-            # (the next run waits until this one is removed)
-            agent "$(policy "$(workspace)")" true
+            # (one that wants the workspace itself waits until this one is removed)
+            agent "$(policy "$w")" true
         fi
         waiting held
         id=$(sed -n "s#^\([0-9a-f]*\)/files.*$w.*#\1#p" <<< "$output")
@@ -631,7 +633,8 @@ refused () {
     kill -CONT "$first"
     agent "$p" true
     check "then it starts" 0 "$status"
-    check "and nothing is left of the first" "" "$(sc ps -aq)"
+    # (the one that ended just now may still be there)
+    check "and nothing is left of the first" "" "$(sc ps -a --format '{{.Names}}' | grep -F "$(basename -a $dirs)")"
     wait "$first"
     check "with an error" 125 "$?"
 }

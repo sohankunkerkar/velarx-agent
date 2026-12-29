@@ -162,8 +162,9 @@ const ASK: &str = "ask.json";
 
 /// Remove what is left of the runs that were killed together with their broker, for
 /// one who has the lock of all runs. (Nothing of them runs: their sandboxes ended
-/// with it.)
-fn sweep(dir: &Path) {
+/// with it.) Whether all of them are known to be gone.
+fn sweep(dir: &Path) -> bool {
+    let mut gone = true;
     for run in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if !run.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -171,7 +172,7 @@ fn sweep(dir: &Path) {
         let file = run.path().join(ASK);
         match std::fs::read(&file).map(|text| serde_json::from_slice(&text)) {
             Ok(Ok(ask)) => {
-                broker::clean(&ask, true);
+                gone &= broker::clean(&ask, true);
             }
             // (its sandbox did not start)
             Err(e) if e.kind() == NotFound => drop(Clean(run.path())),
@@ -180,6 +181,7 @@ fn sweep(dir: &Path) {
             Err(e) => eprintln!("velarx-agent: {}: {e}", file.display()),
         }
     }
+    gone
 }
 
 /// Remove what is left of killed runs, if no broker and no run is there to do it.
@@ -224,7 +226,9 @@ fn broker(dir: &Path, env: &[(String, String)]) -> Res<(UnixStream, String, impl
     // (a new broker does not know the runs of one that was killed: they stop their
     // sandboxes first)
     hold(FlockOperation::LockExclusive)?;
-    sweep(dir);
+    if !sweep(dir) {
+        return Err("the sandbox of an earlier run may still run".into());
+    }
     let unit = format!("velarx-agent-broker-{}.service", receipt::random_id()?);
     std::fs::write(&name, &unit).map_err(|e| format!("{}: {e}", name.display()))?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -442,10 +446,7 @@ pub fn run(options: &Options) -> Res<i32> {
         }
         let real = apart(workspace, &guards)?;
         guarded = numbers(&guards);
-        if p.in_place {
-            place = Some(real);
-            closed(workspace)?;
-        }
+        place = Some(real);
     }
 
     // (only now: a program in the workspace would be the agent's)
@@ -497,6 +498,7 @@ pub fn run(options: &Options) -> Res<i32> {
         shelf: push::shelf(&id)?,
         workspace: work.clone(),
         place,
+        alone: p.in_place,
         files: home.clone(),
         dir: dir.clone(),
     };
@@ -538,6 +540,7 @@ pub fn run(options: &Options) -> Res<i32> {
         }
         (Some(real), None) => {
             plain(real)?;
+            closed(real)?;
             Some(look(real)?)
         }
         _ => None,

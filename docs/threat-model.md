@@ -26,7 +26,7 @@ receipts or velarx's own store is in it, or a secret file, a login of a registry
 the policy, the key or gVisor, also as a hard link.
 
 With `in_place = true` the agent changes the workspace itself.  It is then
-refused also when another such run uses it, when a file in it is a hard link to
+refused also when another run uses it, or a copy of it, when a file in it is a hard link to
 one outside (as `uv` and `pnpm` make them: a copy can stay), and when other users
 can enter it, unless its file system is mounted `nosuid`.
 
