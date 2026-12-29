@@ -443,6 +443,11 @@ pub fn waits(id: &str) -> Res<bool> {
     Ok(count(id)? > 0)
 }
 
+/// The lock of the one who sends or removes the pushes that `name` names.
+fn lock(name: &str) -> Res<Option<std::fs::File>> {
+    files::lock(&shelf(name.split('/').next().unwrap_or(name))?)
+}
+
 /// The pushes of one run, or one of them, as the user names them: `ID` or `ID/N`.
 fn named(name: &str) -> Res<Vec<(PathBuf, Waiting)>> {
     let (id, one) = match name.split_once('/') {
@@ -607,8 +612,9 @@ pub fn list(only: Option<&str>) -> Res<String> {
     Ok(out)
 }
 
-/// Whether the server says that it changed each ref, or why not.
-fn accepted(answer: &[u8], push: &Waiting) -> Res<()> {
+/// Whether the server says that it changed each ref, or why not (without the
+/// secret, if that is in its words).
+fn accepted(answer: &[u8], push: &Waiting, secret: Option<&str>) -> Res<()> {
     let unreadable = "the server's answer cannot be read: look there before you send it again";
     let packets = |mut data: &[u8]| -> Res<Vec<Vec<u8>>> {
         let mut out = Vec::new();
@@ -631,7 +637,11 @@ fn accepted(answer: &[u8], push: &Waiting) -> Res<()> {
     };
     let lines: Vec<_> = report
         .iter()
-        .map(|l| String::from_utf8_lossy(l).trim_end().to_string())
+        .map(|l| {
+            let l = String::from_utf8_lossy(l);
+            let l = l.strip_suffix('\n').unwrap_or(&l);
+            secret.map_or(l.to_string(), |s| l.replace(s, "[the secret]"))
+        })
         .collect();
     if lines.first().is_none_or(|l| l != "unpack ok") {
         return Err(format!("the server did not take it: {:?}", lines.first()));
@@ -694,7 +704,7 @@ pub fn fuzz_push(data: &[u8]) {
     assert!(!list.passes(&fuzz_service()) || list.changes.iter().all(agents));
     if let Some(answer) = list.answer().filter(|_| !list.changes.is_empty()) {
         let push = fuzz_waiting(list.changes.clone(), list.can("side-band-64k"));
-        let why = accepted(&answer, &push).unwrap_err();
+        let why = accepted(&answer, &push, None).unwrap_err();
         assert!(why.contains(WAITS), "{why}");
     }
 }
@@ -726,7 +736,7 @@ pub fn fuzz_answer(data: &[u8]) {
         old: "1".repeat(40),
         new: "2".repeat(40),
     };
-    if accepted(data, &fuzz_waiting(vec![change], side_band)).is_ok() {
+    if accepted(data, &fuzz_waiting(vec![change], side_band), None).is_ok() {
         let report = if side_band {
             first_band(data)
         } else {
@@ -734,6 +744,27 @@ pub fn fuzz_answer(data: &[u8]) {
         };
         let says = |words: &[u8]| report.windows(words.len()).any(|w| w == words);
         assert!(says(b"unpack ok") && says(b"ok refs/heads/main"));
+    }
+}
+
+/// All of an answer, of which something new comes within each `limit`.
+async fn whole<B: hyper::body::Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    limit: Duration,
+) -> Res<Vec<u8>>
+where
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout(limit, body.frame()).await {
+            Err(_) => return Err("nothing more comes".into()),
+            Ok(None) => return Ok(out),
+            Ok(Some(frame)) => {
+                let frame = frame.map_err(|e| e.to_string())?;
+                out.extend(frame.into_data().unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -748,24 +779,29 @@ async fn send(push: &Waiting, body: Vec<u8>) -> Res<()> {
     }
     let body: Body = Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed();
     let mut request = request.body(body).map_err(|e| e.to_string())?;
-    if let Some((name, value, _)) = open.secret {
+    let mut secret = None;
+    if let Some((name, value, text)) = open.secret {
         request.headers_mut().insert(name, value);
+        secret = String::from_utf8(text).ok();
     }
-    let answer = async {
-        let answer = broker::client().request(request).await;
-        let answer = answer.map_err(|e| format!("the service does not answer: {e}"))?;
-        let status = answer.status();
-        if !status.is_success() {
-            return Err(format!("the service says {status}"));
-        }
-        let all = answer.into_body().collect().await;
-        Ok(all.map_err(|e| e.to_string())?.to_bytes())
-    };
+    const LOOK: &str = "it may have been sent: look at the server before you send it again";
     let limit = Duration::from_secs(push.service.timeout);
-    let answer = tokio::time::timeout(limit, answer)
-        .await
-        .map_err(|_| "no answer in time: look at the server before you send it again")??;
-    accepted(&answer, push)
+    let answer = match tokio::time::timeout(limit, broker::client().request(request)).await {
+        Err(_) => return Err(format!("no answer in time: {LOOK}")),
+        Ok(Err(e)) if e.is_connect() => return Err(format!("the service is not reached: {e}")),
+        Ok(Err(e)) => return Err(format!("the service does not answer: {e}: {LOOK}")),
+        Ok(Ok(answer)) => answer,
+    };
+    let status = answer.status();
+    if status.is_server_error() {
+        return Err(format!("the service says {status}: {LOOK}"));
+    }
+    if !status.is_success() {
+        return Err(format!("the service says {status}"));
+    }
+    let all = whole(answer.into_body(), limit).await;
+    let all = all.map_err(|e| format!("the answer is not complete: {e}: {LOOK}"))?;
+    accepted(&all, push, secret.as_deref())
 }
 
 /// Whether `later` does all that `push` would: its refs too, from the same start,
@@ -793,6 +829,7 @@ fn either(pushes: &[(PathBuf, Waiting)]) -> Option<[&PathBuf; 2]> {
 
 /// Send the pushes that `name` names, in order, up to the first that fails.
 pub fn keep(name: &str) -> Res<()> {
+    let _lock = lock(name)?;
     let mut pushes = named(name)?;
     if let Some(two) = either(&pushes) {
         let [one, other] = two.map(|p| p.file_stem().unwrap_or_default().display().to_string());
@@ -833,6 +870,7 @@ pub fn keep(name: &str) -> Res<()> {
 
 /// Forget the pushes that `name` names.
 pub fn discard(name: &str) -> Res<()> {
+    let _lock = lock(name)?;
     for (about, push) in named(name)? {
         remove(&about).map_err(|e| format!("{}: {e}", about.display()))?;
         println!("discarded {}", told(&push));
@@ -972,7 +1010,7 @@ mod tests {
                 side_band,
                 sha256: String::new(),
             };
-            let said = accepted(&list.answer().unwrap(), &waiting).unwrap_err();
+            let said = accepted(&list.answer().unwrap(), &waiting, None).unwrap_err();
             assert!(said.contains(WAITS), "{said}");
         }
         let silent = list(&push(&["refs/heads/main"], "")).unwrap();
@@ -994,7 +1032,7 @@ mod tests {
         };
         let says = |lines: &[&str]| {
             let text: String = lines.iter().map(|l| packet(l)).collect();
-            accepted((text + "0000").as_bytes(), &waiting).is_ok()
+            accepted((text + "0000").as_bytes(), &waiting, None).is_ok()
         };
         assert!(says(&[
             "unpack ok\n",
@@ -1004,7 +1042,7 @@ mod tests {
         assert!(!says(&["unpack ok\n", "ok refs/heads/a\n"]));
         let half =
             packet("unpack ok\n") + &packet("ok refs/heads/a\n") + &packet("ng refs/heads/b old\n");
-        let said = accepted((half + "0000").as_bytes(), &waiting).unwrap_err();
+        let said = accepted((half + "0000").as_bytes(), &waiting, None).unwrap_err();
         assert!(said.contains("took [\"refs/heads/a\"]"), "{said}");
         assert!(!says(&[
             "unpack ok\n",
@@ -1017,7 +1055,15 @@ mod tests {
             "ok refs/heads/b\n"
         ]));
         assert!(!says(&[]));
-        assert!(accepted(b"<html>", &waiting).is_err());
+        assert!(accepted(b"<html>", &waiting, None).is_err());
+        let leak = packet("unpack no tok-1 here\n") + "0000";
+        let said = accepted(leak.as_bytes(), &waiting, Some("tok-1")).unwrap_err();
+        assert!(said.contains("no [the secret] here"), "{said}");
+        // (a space to Unicode, and a part of the name to git)
+        let odd = list(&push(&["refs/heads/a\u{a0}"], "")).unwrap();
+        let odd = fuzz_waiting(odd.changes, false);
+        let taken = packet("unpack ok\n") + &packet("ok refs/heads/a\u{a0}\n") + "0000";
+        accepted(taken.as_bytes(), &odd, None).unwrap();
     }
 
     #[test]
@@ -1094,6 +1140,37 @@ mod tests {
         one.take(HELD).unwrap();
         one.stays();
         assert_eq!(used.load(Ordering::Relaxed), HELD);
+    }
+
+    #[test]
+    fn an_answer_that_stops_is_not_waited_for() {
+        struct Stops(Option<Bytes>);
+        impl hyper::body::Body for Stops {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                match self.0.take() {
+                    Some(data) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data)))),
+                    None => std::task::Poll::Pending,
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let limit = Duration::from_secs(600);
+            let all = whole(Full::new(Bytes::from("ok")), limit).await;
+            assert_eq!(all.unwrap(), b"ok");
+            let stops = Stops(Some(Bytes::from("ok")));
+            assert!(whole(stops, limit).await.is_err());
+        });
     }
 
     #[test]

@@ -297,6 +297,8 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     repository two; old=$(at two heads/main)
     agent "$P" sh -c 'export HOME=/tmp; git push origin HEAD:main'
     id=$(receipt 'r["id"]')
+    run flock "$WORKDIR/state/velarx-agent/$id.held" env "${ENV[@]}" "$BIN/velarx-agent" keep "$id"
+    check_match "one command at a time has it" "another command is at work" "$output"
     waiting discard "$id"
     check "discarded" 0 "$status"
     waiting keep "$id"
